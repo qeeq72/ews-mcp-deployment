@@ -172,15 +172,7 @@ These live in **`.env`** (per-deployment values and secrets).
 |---|---|---|
 | `EWS_SERVER_URL` | `https://outlook.office365.com/EWS/Exchange.asmx` | The EWS endpoint. Fixed and well-known for Office 365; change only for on-prem/other clouds. |
 | `TIMEZONE` | `UTC` | **Fallback only**, applied to *naive* datetimes (no offset). Returned times carry `+00:00`. The user roams across time zones, so clients should always send offset-aware ISO 8601 (e.g. `2026-06-10T09:00:00+05:00`) and convert UTC back to the user's local zone on display. `UTC` keeps any accidental naive value unambiguous. Must be an **IANA name** (`UTC`, `Europe/Moscow`), never an offset like `UTC+03:00`. |
-
-> **Disabling individual tools.** The `ENABLE_*` flags are group-level. To drop
-> a *single* tool (e.g. block all deletes), set `DISABLED_TOOLS` in `.env` — a
-> comma-separated list of tool names. It's enforced server-side by
-> [patches/main.py](patches/main.py): listed tools are removed before any client
-> sees them, so it applies to every client at once. The `.env.example` default
-> blocks `delete_email` and `delete_contact`; other `delete_*` tools
-> (`delete_appointment`, `delete_task`, `delete_attachment`) stay available. Add
-> them to the list to block more, or leave it empty to disable nothing.
+| `DISABLED_TOOLS` | `delete_email,delete_contact` | **Per-tool blocklist** — comma-separated tool names dropped at startup. This is the *only* per-tool knob; the `ENABLE_*` flags below are group-level. Enforced server-side by [patches/main.py](patches/main.py): listed tools are removed before any client sees them in `tools/list`, so it applies to every client at once. The default blocks the two highest-risk deletes; add `delete_appointment` / `delete_task` / `delete_attachment` to block more, or leave empty to disable nothing. |
 
 ### Optional — tuning and feature toggles
 
