@@ -1,0 +1,10 @@
+.env
+.env.local
+.mcp.json
+CLAUDE.md
+
+# Runtime volumes: keep the folders (via .keep), ignore their contents
+data/*
+!data/.keep
+logs/*
+!logs/.keep

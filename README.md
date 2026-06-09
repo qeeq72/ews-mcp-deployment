@@ -1,0 +1,224 @@
+# ews-mcp
+
+A small **deployment wrapper** around the third-party [`ews-mcp`](https://github.com/azizmazrou/ews-mcp)
+image — an MCP server that bridges a Microsoft Outlook / Exchange (Office 365)
+mailbox to MCP clients (Claude Desktop, Claude Code, etc.) over an SSE endpoint.
+
+There is no application source here. The repo only carries the operational
+artifacts: [docker-compose.yml](docker-compose.yml), two upstream bug-fix
+[patches/](patches/), an `.env` template, and the client-side usage
+[skills/](skills/).
+
+The server is published at `http://127.0.0.1:8000/sse` (loopback only) and
+consumed by a client via a `Bearer` token (see [Connect a client](#4-connect-a-client)).
+
+---
+
+## Prerequisites
+
+- **Docker Engine + Compose v2** (`docker compose …`) on any host that runs them
+  — Linux, macOS, or Windows; the container runtime (Docker Engine, Docker
+  Desktop, colima, Podman, …) doesn't matter.
+- **Network egress to Office 365** — outbound HTTPS to `outlook.office365.com`
+  and the Azure AD login endpoints.
+- **An Azure AD app registration** with **application** (app-only) access to the
+  target mailbox — see step 1. You cannot start the server without it.
+
+---
+
+## Setup (before first launch)
+
+### 1. Register an Azure AD app (app-only OAuth)
+
+The server authenticates as the application, not as an interactive user. In the
+[Azure Portal](https://portal.azure.com) → **App registrations** → your app:
+
+1. Note the **Application (client) ID**, **Directory (tenant) ID**, and create a
+   **client secret**.
+2. **API permissions** → add **Office 365 Exchange Online → `full_access_as_app`**
+   (an *Application* permission, not Delegated).
+3. **Grant admin consent** for that permission. Without consent the OAuth token
+   is issued but every EWS call is rejected.
+
+> Why it matters: app-only OAuth is what lets the container run unattended (no
+> user sign-in). `full_access_as_app` + admin consent is the exact grant the
+> mailbox operations require — anything less fails at connection time.
+
+### 2. Create your `.env`
+
+```bash
+cp .env.example .env
+```
+
+Then fill in the values (the file is gitignored — never commit it). See
+[Environment variables](#environment-variables) for what each one does and why.
+
+### 3. Generate the API key
+
+The server **refuses to start without `MCP_API_KEY`** (it binds to `0.0.0.0` for
+Docker port-forwarding, and the upstream guards that with a mandatory key).
+Generate a strong one and put it in `.env`:
+
+```bash
+openssl rand -hex 32
+```
+
+### 4. Connect a client
+
+This is a **standard MCP-over-SSE server** — the connection contract is the same
+for any MCP client (Claude Desktop, Claude Code, a custom agent like Hermes,
+etc.). Only the config *syntax* differs per client. Every client needs exactly
+three things:
+
+| Parameter | Value |
+|---|---|
+| Transport | `sse` |
+| URL | `http://127.0.0.1:8000/sse` |
+| Auth header | `Authorization: Bearer <your MCP_API_KEY>` |
+
+The bound URL alone is **not** enough — the `Bearer` header is mandatory or the
+server rejects the connection.
+
+**Claude family** (`.mcp.json`, gitignored):
+
+```json
+{
+  "mcpServers": {
+    "ews": {
+      "type": "sse",
+      "url": "http://127.0.0.1:8000/sse",
+      "headers": { "Authorization": "Bearer <your MCP_API_KEY>" }
+    }
+  }
+}
+```
+
+**Any other agent (e.g. Hermes):** register an SSE MCP server using whatever
+configuration mechanism that agent provides, plugging in the same three values
+above. There is no Claude-specific magic in the endpoint.
+
+> **⚠️ Networking — read this if the client runs elsewhere.** The port is
+> published on the host as `127.0.0.1:8000`, i.e. the host's loopback. `127.0.0.1`
+> resolves *inside the calling process's network namespace*:
+> - **Same host, on the host's loopback** (a process on the Docker host, or a
+>   client sharing host networking) → `http://127.0.0.1:8000/sse` works as-is.
+> - **A different container** (Hermes in its own container) → `127.0.0.1` points
+>   at *that* container, not this server. Connect them instead by either:
+>   - putting both on the **same Docker network** and using the service name:
+>     `http://ews-mcp:8000/sse` (and change the compose `ports` bind / add the
+>     network), or
+>   - pointing the client at the **host's reachable address**
+>     (`host.docker.internal` on Docker Desktop, or the host LAN IP) — and widen
+>     the `ports` bind in [docker-compose.yml](docker-compose.yml) beyond
+>     `127.0.0.1` accordingly.
+>
+> Whichever route you pick, the `MCP_API_KEY` is still the gate — don't expose
+> the port without it.
+
+---
+
+## Run
+
+```bash
+docker compose up -d        # start (detached)
+docker compose logs -f      # follow logs — look for "Successfully connected to Exchange"
+curl http://127.0.0.1:8000/health   # → HTTP 200 when ready
+docker compose down         # stop
+```
+
+A healthy start logs `✓ Successfully connected to Exchange` and
+`Server ready - listening on http://0.0.0.0:8000`.
+
+---
+
+## Client usage skill
+
+[skills/](skills/) holds a **client-side skill** that teaches an agent how to
+*use* this server — it is not loaded or executed by the container. It documents
+the full tool catalog (email, calendar, contacts, tasks, folders, attachments,
+plus the agent-secretary layer), the conventions agents trip over (the
+base64 attachment boundary, opaque IDs, the UTC time-zone handling), and ready
+workflows.
+
+- [skills/SKILL.md](skills/SKILL.md) — entry point and tool index.
+- [skills/references/](skills/references/) — per-area tool parameters and
+  workflows, extracted from the running server (authoritative).
+
+Make it available to your agent however that agent loads skills (for Claude
+Code, place or symlink it under a `skills/` directory it scans). It complements
+the connection config from [step 4](#4-connect-a-client): the config gets the
+agent *connected*, the skill teaches it to *drive* the mailbox well.
+
+---
+
+## Environment variables
+
+These live in **`.env`** (per-deployment values and secrets).
+
+### Required — the server won't work without these
+
+| Variable | Example | Why it matters |
+|---|---|---|
+| `EWS_EMAIL` | `mailbox@your-domain.com` | The mailbox the server operates on. Identity for app-only OAuth and the default target of every tool call. |
+| `EWS_AUTH_TYPE` | `oauth2` | Selects OAuth2 app-only auth (vs. basic). Must be `oauth2` for Office 365. |
+| `EWS_CLIENT_ID` | *(from Azure)* | Azure AD app's client ID — half of the OAuth identity. |
+| `EWS_CLIENT_SECRET` | *(from Azure)* | Azure AD app's secret — the credential. **Secret; rotate periodically.** |
+| `EWS_TENANT_ID` | *(from Azure)* | Azure AD tenant the app and mailbox belong to. |
+| `MCP_API_KEY` | `openssl rand -hex 32` | **Mandatory.** The server binds to `0.0.0.0` and refuses to start without it; it's also the `Bearer` token every client must present. No key → no startup, and no key on the client → connection rejected. |
+
+### Important — has a sensible default, but understand it
+
+| Variable | Default | Why it matters |
+|---|---|---|
+| `EWS_SERVER_URL` | `https://outlook.office365.com/EWS/Exchange.asmx` | The EWS endpoint. Fixed and well-known for Office 365; change only for on-prem/other clouds. |
+| `TIMEZONE` | `UTC` | **Fallback only**, applied to *naive* datetimes (no offset). Returned times carry `+00:00`. The user roams across time zones, so clients should always send offset-aware ISO 8601 (e.g. `2026-06-10T09:00:00+05:00`) and convert UTC back to the user's local zone on display. `UTC` keeps any accidental naive value unambiguous. Must be an **IANA name** (`UTC`, `Europe/Moscow`), never an offset like `UTC+03:00`. |
+
+### Optional — tuning and feature toggles
+
+| Variable | Default | Purpose |
+|---|---|---|
+| `ENABLE_CACHE` / `CACHE_TTL` | `true` / `300` | In-memory response caching and its TTL (seconds). |
+| `CONNECTION_POOL_SIZE` | `10` | EWS connection pool size. |
+| `REQUEST_TIMEOUT` | `30` | Per-request timeout (seconds). |
+| `RATE_LIMIT_ENABLED` / `RATE_LIMIT_REQUESTS_PER_MINUTE` | `true` / `60` | Client-side rate limiting against EWS throttling. |
+| `ENABLE_EMAIL` / `ENABLE_CALENDAR` / `ENABLE_CONTACTS` / `ENABLE_TASKS` / `ENABLE_FOLDERS` / `ENABLE_ATTACHMENTS` | `true` | Toggle whole tool groups. Disable what you don't use to shrink the tool surface. |
+| `ENABLE_AUDIT_LOG` | `true` | Write an audit log of actions under `./logs`. |
+| `MAX_ATTACHMENT_SIZE` | `10485760` | Max attachment size in bytes (10 MB). |
+
+---
+
+## Patches
+
+The upstream image has two bugs that break app-only OAuth against Office 365. We
+don't rebuild it — [patches/](patches/) holds corrected source files
+bind-mounted read-only over `/app/src/` in compose:
+
+- [patches/auth.py](patches/auth.py) — wraps the identity in an `Identity` object
+  (`OAuth2Credentials` requires it, not a bare string).
+- [patches/ews_client.py](patches/ews_client.py) — tests the connection via
+  `account.inbox.total_count` instead of `account.root.tree()`, which app-only
+  OAuth can't traverse ("Not allowed to access Non IPM folder.").
+
+**After bumping the image tag**, re-extract the originals
+(`docker run --rm --entrypoint sh <image> -c "cat /app/src/auth.py"`) and
+re-apply the fixes if upstream changed those files.
+
+---
+
+## Security notes
+
+- Port `8000` is bound to `127.0.0.1` only — keep it local unless you have a
+  specific reason to expose it (and even then, the `MCP_API_KEY` is the gate).
+- `.env`, `.mcp.json`, `data/`, and `logs/` are gitignored — they hold
+  credentials, the live API key, the cached mailbox, and message content. Never
+  commit them.
+- Rotate `MCP_API_KEY` and `EWS_CLIENT_SECRET` if either is ever exposed.
+
+---
+
+## Updating the image
+
+The image is pinned to a `sha-<commit>` tag (upstream publishes no semver tags).
+To upgrade: pick a newer `sha-<commit>` tag, update the `image:` line in
+[docker-compose.yml](docker-compose.yml), re-verify the patches still apply
+(see above), then `docker compose pull && docker compose up -d`.

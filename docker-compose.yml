@@ -1,0 +1,53 @@
+services:
+  ews-mcp:
+    # Pinned to a specific build (no semver tags upstream — only sha-<commit>).
+    # sha-d8023be == git commit d8023be, built 2026-05-03.
+    # Digest: sha256:72d52ff4045868a8b9cdba36a0533cfe54263bd6b83e5922fa402d7e1037b450
+    # To bump: pick a newer sha-<commit> tag and re-verify the patches still apply.
+    image: ghcr.io/azizmazrou/ews-mcp:sha-d8023be
+    container_name: ews-mcp
+    restart: unless-stopped
+    env_file:
+      - .env
+    environment:
+      # Run as a plain EWS API — no AI features. These override anything in .env.
+      # The lone AI tool (semantic_search_emails) is only registered when
+      # ENABLE_AI and ENABLE_SEMANTIC_SEARCH are both true (src/main.py).
+      ENABLE_AI: "false"
+      ENABLE_SEMANTIC_SEARCH: "false"
+      ENABLE_EMAIL_CLASSIFICATION: "false"
+      ENABLE_EMAIL_SUMMARIZATION: "false"
+      # Transport / server config — fixed for this deployment (override .env).
+      EWS_AUTODISCOVER: "true"
+      MCP_SERVER_NAME: "ews"
+      MCP_TRANSPORT: "sse"
+      # Must be 0.0.0.0 for Docker port forwarding; the ports mapping below
+      # binds it to 127.0.0.1 on the host.
+      MCP_HOST: "0.0.0.0"
+      MCP_PORT: "8000"
+      LOG_LEVEL: "INFO"
+    ports:
+      - "127.0.0.1:8000:8000"
+    volumes:
+      - ./data:/app/data
+      - ./logs:/app/logs
+      # Patch: upstream auth.py passes a str to OAuth2Credentials(identity=...),
+      # which exchangelib requires to be an Identity object. See patches/auth.py.
+      - ./patches/auth.py:/app/src/auth.py:ro
+      # Patch: upstream tests the connection via account.root.tree(), which
+      # touches non-IPM system folders app-only OAuth can't read. See patches/ews_client.py.
+      - ./patches/ews_client.py:/app/src/ews_client.py:ro
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/health', timeout=3)"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 15s
+    # Cap the container's stdout/stderr logs (json-file driver). Keeps at most
+    # 3 rotated files of 10 MB each = ~30 MB. Separate from the app's own file
+    # logs under ./logs.
+    logging:
+      driver: "json-file"
+      options:
+        max-size: "10m"
+        max-file: "3"
