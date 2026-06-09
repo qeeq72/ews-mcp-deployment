@@ -173,6 +173,15 @@ These live in **`.env`** (per-deployment values and secrets).
 | `EWS_SERVER_URL` | `https://outlook.office365.com/EWS/Exchange.asmx` | The EWS endpoint. Fixed and well-known for Office 365; change only for on-prem/other clouds. |
 | `TIMEZONE` | `UTC` | **Fallback only**, applied to *naive* datetimes (no offset). Returned times carry `+00:00`. The user roams across time zones, so clients should always send offset-aware ISO 8601 (e.g. `2026-06-10T09:00:00+05:00`) and convert UTC back to the user's local zone on display. `UTC` keeps any accidental naive value unambiguous. Must be an **IANA name** (`UTC`, `Europe/Moscow`), never an offset like `UTC+03:00`. |
 
+> **Disabling individual tools.** The `ENABLE_*` flags are group-level. To drop
+> a *single* tool (e.g. block all deletes), set `DISABLED_TOOLS` in `.env` — a
+> comma-separated list of tool names. It's enforced server-side by
+> [patches/main.py](patches/main.py): listed tools are removed before any client
+> sees them, so it applies to every client at once. The `.env.example` default
+> blocks `delete_email` and `delete_contact`; other `delete_*` tools
+> (`delete_appointment`, `delete_task`, `delete_attachment`) stay available. Add
+> them to the list to block more, or leave it empty to disable nothing.
+
 ### Optional — tuning and feature toggles
 
 | Variable | Default | Purpose |
@@ -181,7 +190,7 @@ These live in **`.env`** (per-deployment values and secrets).
 | `CONNECTION_POOL_SIZE` | `10` | EWS connection pool size. |
 | `REQUEST_TIMEOUT` | `30` | Per-request timeout (seconds). |
 | `RATE_LIMIT_ENABLED` / `RATE_LIMIT_REQUESTS_PER_MINUTE` | `true` / `60` | Client-side rate limiting against EWS throttling. |
-| `ENABLE_EMAIL` / `ENABLE_CALENDAR` / `ENABLE_CONTACTS` / `ENABLE_TASKS` / `ENABLE_FOLDERS` / `ENABLE_ATTACHMENTS` | `true` | Toggle whole tool groups. Disable what you don't use to shrink the tool surface. |
+| `ENABLE_EMAIL` / `ENABLE_CALENDAR` / `ENABLE_CONTACTS` / `ENABLE_TASKS` | `true` | Toggle whole tool **groups**. Disable what you don't use to shrink the tool surface. (Upstream also exposes `ENABLE_FOLDERS`/`ENABLE_ATTACHMENTS`, but in this image they are no-ops — folders are always registered and attachments ride on `ENABLE_EMAIL`.) |
 | `ENABLE_AUDIT_LOG` | `true` | Write an audit log of actions under `./logs`. |
 | `MAX_ATTACHMENT_SIZE` | `10485760` | Max attachment size in bytes (10 MB). |
 
@@ -189,19 +198,24 @@ These live in **`.env`** (per-deployment values and secrets).
 
 ## Patches
 
-The upstream image has two bugs that break app-only OAuth against Office 365. We
-don't rebuild it — [patches/](patches/) holds corrected source files
-bind-mounted read-only over `/app/src/` in compose:
+The upstream image has two OAuth bugs plus a missing capability. We don't
+rebuild it — [patches/](patches/) holds modified source files bind-mounted
+read-only over `/app/src/` in compose:
 
 - [patches/auth.py](patches/auth.py) — wraps the identity in an `Identity` object
   (`OAuth2Credentials` requires it, not a bare string).
 - [patches/ews_client.py](patches/ews_client.py) — tests the connection via
   `account.inbox.total_count` instead of `account.root.tree()`, which app-only
   OAuth can't traverse ("Not allowed to access Non IPM folder.").
+- [patches/main.py](patches/main.py) — adds a **per-tool blocklist** via the
+  `DISABLED_TOOLS` env var (see below). Upstream only toggles tools by group
+  (`ENABLE_*`); this lets you drop individual tools for every client at once.
 
 **After bumping the image tag**, re-extract the originals
 (`docker run --rm --entrypoint sh <image> -c "cat /app/src/auth.py"`) and
-re-apply the fixes if upstream changed those files.
+re-apply the fixes if upstream changed those files. `main.py` is the full
+upstream file with a small inserted block marked `--- PATCH … --- END PATCH ---`;
+re-extract and re-insert that block so you don't pin a stale `main.py`.
 
 ---
 

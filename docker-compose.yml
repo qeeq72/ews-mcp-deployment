@@ -26,6 +26,8 @@ services:
       MCP_HOST: "0.0.0.0"
       MCP_PORT: "8000"
       LOG_LEVEL: "INFO"
+      # Per-tool blocklist (DISABLED_TOOLS) is a per-deployment policy knob —
+      # it lives in .env, not here. Enforced by patches/main.py.
     ports:
       - "127.0.0.1:8000:8000"
     volumes:
@@ -37,6 +39,9 @@ services:
       # Patch: upstream tests the connection via account.root.tree(), which
       # touches non-IPM system folders app-only OAuth can't read. See patches/ews_client.py.
       - ./patches/ews_client.py:/app/src/ews_client.py:ro
+      # Patch: adds a per-tool blocklist (DISABLED_TOOLS env) on top of the
+      # upstream group-level ENABLE_* flags. See patches/main.py.
+      - ./patches/main.py:/app/src/main.py:ro
     healthcheck:
       test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/health', timeout=3)"]
       interval: 30s
