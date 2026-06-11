@@ -190,8 +190,8 @@ These live in **`.env`** (per-deployment values and secrets).
 
 ## Patches
 
-The upstream image has two OAuth bugs plus two capabilities it lacks. We don't
-rebuild it — [patches/](patches/) holds modified (and one new) source files
+The upstream image has two OAuth bugs plus capabilities it lacks. We don't
+rebuild it — [patches/](patches/) holds modified upstream files and new modules
 bind-mounted read-only over `/app/src/` in compose:
 
 - [patches/auth.py](patches/auth.py) — wraps the identity in an `Identity` object
@@ -204,8 +204,10 @@ bind-mounted read-only over `/app/src/` in compose:
   - a **per-tool blocklist** via the `DISABLED_TOOLS` env var (see below);
     upstream only toggles tools by group (`ENABLE_*`), this drops individual
     tools for every client at once.
-  - registration of the **`create_online_meeting` tool** — just an import +
-    register; the implementation lives in `online_meeting.py` below.
+  - registration of the **Teams-aware calendar tools** — just imports +
+    register: it adds `create_online_meeting` and replaces `get_calendar` with
+    the join-link-aware version. The implementations live in the two modules
+    below.
 - [patches/online_meeting.py](patches/online_meeting.py) — a **new module** (not
   an upstream file) implementing `create_online_meeting`, which mints a real
   **Microsoft Teams** join link. EWS (and thus `create_appointment`) cannot
@@ -214,14 +216,25 @@ bind-mounted read-only over `/app/src/` in compose:
   credentials** already configured for EWS (no new creds). Stdlib-only, no new
   dependencies. It needs extra Graph grants to actually mint the link — see
   [Teams online meetings](#teams-online-meetings-create_online_meeting).
+- [patches/calendar_links.py](patches/calendar_links.py) — a **new module** (not
+  an upstream file) that subclasses the upstream `GetCalendarTool` to also
+  surface each event's Teams link. Upstream `get_calendar` omits the event body,
+  and EWS has no first-class "join URL" field, so the call link was invisible to
+  clients. This override additionally fetches the `body` and extracts the
+  `https://teams.microsoft.com/…` link, adding `is_online_meeting` + `join_url`
+  to every returned event. Works for any Teams meeting (this server, Outlook,
+  anyone); the EWS `item_id` is preserved so `update`/`delete_appointment` still
+  work. Stdlib + exchangelib only.
 
 **After bumping the image tag**, re-extract the upstream originals
 (`docker run --rm --entrypoint sh <image> -c "cat /app/src/auth.py"`) and
 re-apply the `auth.py` / `ews_client.py` fixes if upstream changed those files.
 `main.py` is the full upstream file with the two inserted blocks — re-extract it
 and re-insert those blocks so you don't pin a stale `main.py`. `online_meeting.py`
-is self-contained (it only depends on the image's `BaseTool` / `exceptions` /
-`utils`); after a bump, just confirm those interfaces still exist.
+is self-contained (depends only on the image's `BaseTool` / `exceptions` /
+`utils`); `calendar_links.py` subclasses the upstream `GetCalendarTool` and
+mirrors its EWS query, so after a bump confirm those interfaces still exist and
+that the upstream `get_calendar` query hasn't gained fields you want to keep.
 
 ---
 

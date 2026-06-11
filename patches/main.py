@@ -859,16 +859,23 @@ class EWSMCPServer:
             executor_schema = executor.get_schema()
             self.tools[executor_schema["name"]] = executor
 
-        # --- PATCH: register Graph-backed Teams online-meeting tool ------------
-        # create_online_meeting mints a real Teams link via Microsoft Graph —
-        # something EWS cannot do. Implementation lives in the bind-mounted
-        # online_meeting.py (kept out of this file so the patch stays thin).
-        # Rides the calendar group toggle; the DISABLED_TOOLS blocklist below
-        # can still drop it by name.
+        # --- PATCH: Teams-aware calendar tools (Graph + join links) -----------
+        # Implementations live in bind-mounted modules (kept out of this file so
+        # the patch stays thin). Both ride the calendar group toggle; the
+        # DISABLED_TOOLS blocklist below can still drop either by name.
         if self.settings.enable_calendar:
+            # create_online_meeting: mints a real Teams link via Microsoft Graph
+            # (EWS cannot). New tool.
             from .online_meeting import CreateOnlineMeetingTool
             _om_tool = CreateOnlineMeetingTool(self.ews_client)
             self.tools[_om_tool.get_schema()["name"]] = _om_tool
+
+            # get_calendar: replace the upstream tool with a subclass that also
+            # surfaces each event's Teams join_url (upstream omits the body, so
+            # the link was invisible). Same name → overwrites the entry above.
+            from .calendar_links import GetCalendarWithLinksTool
+            _cal_tool = GetCalendarWithLinksTool(self.ews_client)
+            self.tools[_cal_tool.get_schema()["name"]] = _cal_tool
         # --- END PATCH ---------------------------------------------------------
 
         # --- PATCH: deployment-level per-tool blocklist ------------------------

@@ -46,6 +46,9 @@ services:
       # New module (not an upstream file): the create_online_meeting tool, which
       # mints a real Teams link via Microsoft Graph. See patches/online_meeting.py.
       - ./patches/online_meeting.py:/app/src/online_meeting.py:ro
+      # New module (not an upstream file): get_calendar override that adds each
+      # event's Teams join_url (upstream omits it). See patches/calendar_links.py.
+      - ./patches/calendar_links.py:/app/src/calendar_links.py:ro
     healthcheck:
       test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/health', timeout=3)"]
       interval: 30s

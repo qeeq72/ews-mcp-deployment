@@ -63,6 +63,12 @@ Retrieve calendar events for a date range.
 | `max_results` | integer |  | Maximum number of events to retrieve |
 | `target_mailbox` | string |  | Email address to operate on (requires impersonation/delegate access) |
 
+Each returned event includes `is_online_meeting` (bool) and `join_url` (the
+`https://teams.microsoft.com/…` link, or `null`). The link is extracted from the
+event body, so it works for **any** Teams meeting — created via
+`create_online_meeting`, via Outlook, or by anyone else. Use this to read the
+call link of an *already-created* meeting.
+
 ### `mcp_outlook_update_appointment`
 
 Update an existing calendar appointment.

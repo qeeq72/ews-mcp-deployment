@@ -64,7 +64,7 @@ side, base64-encode it, and pass the string — see the attachment workflow belo
 - `move_email` / `copy_email` / `delete_email` (soft by default; `permanent` to purge).
 
 **Calendar**
-- `get_calendar` — events for a range (default 7 days ahead, max 90).
+- `get_calendar` — events for a range (default 7 days ahead, max 90). Each event includes `is_online_meeting` + `join_url` (the Teams call link, or `null`).
 - `create_appointment` / `update_appointment` / `delete_appointment`.
 - `create_online_meeting` — like `create_appointment` but mints a real **Microsoft Teams** join link (`join_url`). Use whenever the meeting needs a Teams link.
 - `respond_to_meeting` — Accept / Tentative / Decline an invite.
