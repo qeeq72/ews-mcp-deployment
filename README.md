@@ -190,24 +190,75 @@ These live in **`.env`** (per-deployment values and secrets).
 
 ## Patches
 
-The upstream image has two OAuth bugs plus a missing capability. We don't
-rebuild it — [patches/](patches/) holds modified source files bind-mounted
-read-only over `/app/src/` in compose:
+The upstream image has two OAuth bugs plus two capabilities it lacks. We don't
+rebuild it — [patches/](patches/) holds modified (and one new) source files
+bind-mounted read-only over `/app/src/` in compose:
 
 - [patches/auth.py](patches/auth.py) — wraps the identity in an `Identity` object
   (`OAuth2Credentials` requires it, not a bare string).
 - [patches/ews_client.py](patches/ews_client.py) — tests the connection via
   `account.inbox.total_count` instead of `account.root.tree()`, which app-only
   OAuth can't traverse ("Not allowed to access Non IPM folder.").
-- [patches/main.py](patches/main.py) — adds a **per-tool blocklist** via the
-  `DISABLED_TOOLS` env var (see below). Upstream only toggles tools by group
-  (`ENABLE_*`); this lets you drop individual tools for every client at once.
+- [patches/main.py](patches/main.py) — a copy of the upstream file with two
+  small inserted blocks (each marked `--- PATCH … --- END PATCH ---`):
+  - a **per-tool blocklist** via the `DISABLED_TOOLS` env var (see below);
+    upstream only toggles tools by group (`ENABLE_*`), this drops individual
+    tools for every client at once.
+  - registration of the **`create_online_meeting` tool** — just an import +
+    register; the implementation lives in `online_meeting.py` below.
+- [patches/online_meeting.py](patches/online_meeting.py) — a **new module** (not
+  an upstream file) implementing `create_online_meeting`, which mints a real
+  **Microsoft Teams** join link. EWS (and thus `create_appointment`) cannot
+  generate one — that capability lives only in Microsoft Graph. The tool creates
+  the event via Graph (`isOnlineMeeting: true`), reusing the **same app-only
+  credentials** already configured for EWS (no new creds). Stdlib-only, no new
+  dependencies. It needs extra Graph grants to actually mint the link — see
+  [Teams online meetings](#teams-online-meetings-create_online_meeting).
 
-**After bumping the image tag**, re-extract the originals
+**After bumping the image tag**, re-extract the upstream originals
 (`docker run --rm --entrypoint sh <image> -c "cat /app/src/auth.py"`) and
-re-apply the fixes if upstream changed those files. `main.py` is the full
-upstream file with a small inserted block marked `--- PATCH … --- END PATCH ---`;
-re-extract and re-insert that block so you don't pin a stale `main.py`.
+re-apply the `auth.py` / `ews_client.py` fixes if upstream changed those files.
+`main.py` is the full upstream file with the two inserted blocks — re-extract it
+and re-insert those blocks so you don't pin a stale `main.py`. `online_meeting.py`
+is self-contained (it only depends on the image's `BaseTool` / `exceptions` /
+`utils`); after a bump, just confirm those interfaces still exist.
+
+---
+
+## Teams online meetings (`create_online_meeting`)
+
+`create_appointment` (EWS) creates a calendar event but **cannot** attach a
+Microsoft Teams join link — that is a Microsoft Graph capability, not an EWS
+one. The [patches/main.py](patches/main.py) patch adds a separate
+`create_online_meeting` tool that creates the event through Graph with
+`isOnlineMeeting: true`, so Graph generates a real Teams meeting and returns its
+`join_url`.
+
+It reuses the **same app-only credentials** as EWS (`EWS_CLIENT_ID` /
+`EWS_CLIENT_SECRET` / `EWS_TENANT_ID`) — **no new credentials and no new `.env`
+entries.** It only requests a Graph token instead of an EWS one. But the Azure
+app needs two extra grants beyond the EWS setup:
+
+1. **Graph API permissions** (Azure Portal → your app → *API permissions* →
+   *Microsoft Graph* → *Application*), then **Grant admin consent**:
+   - `Calendars.ReadWrite` — create the event.
+   - `OnlineMeetings.ReadWrite.All` — mint the Teams link.
+2. **Application access policy** (Teams PowerShell) — app-only meeting creation
+   requires an explicit policy authorising the app to act for the mailbox:
+   ```powershell
+   New-CsApplicationAccessPolicy -Identity ews-teams-meetings `
+     -AppIds "<your EWS_CLIENT_ID>" -Description "ews-mcp Graph online meetings"
+   Grant-CsApplicationAccessPolicy -PolicyName ews-teams-meetings `
+     -Identity "<your EWS_EMAIL>"
+   ```
+
+**Until both are in place** the tool does *not* fake success: Graph would create
+a link-less event, so the tool detects the missing link, **rolls the event back**,
+and returns an explicit error naming the missing `OnlineMeetings.ReadWrite.All`
+permission / access policy. Once granted, the same call returns `join_url`.
+
+> Heads-up: EWS for Exchange Online is being retired by Microsoft (Oct 2026).
+> This Graph-backed tool is also the first step off EWS for this deployment.
 
 ---
 

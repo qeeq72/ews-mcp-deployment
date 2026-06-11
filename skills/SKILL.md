@@ -66,6 +66,7 @@ side, base64-encode it, and pass the string — see the attachment workflow belo
 **Calendar**
 - `get_calendar` — events for a range (default 7 days ahead, max 90).
 - `create_appointment` / `update_appointment` / `delete_appointment`.
+- `create_online_meeting` — like `create_appointment` but mints a real **Microsoft Teams** join link (`join_url`). Use whenever the meeting needs a Teams link.
 - `respond_to_meeting` — Accept / Tentative / Decline an invite.
 - `check_availability` — free/busy for a list of people.
 - `find_meeting_times` — suggest slots that fit attendees.

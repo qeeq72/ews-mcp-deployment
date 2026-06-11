@@ -40,8 +40,12 @@ services:
       # touches non-IPM system folders app-only OAuth can't read. See patches/ews_client.py.
       - ./patches/ews_client.py:/app/src/ews_client.py:ro
       # Patch: adds a per-tool blocklist (DISABLED_TOOLS env) on top of the
-      # upstream group-level ENABLE_* flags. See patches/main.py.
+      # upstream group-level ENABLE_* flags, and registers create_online_meeting
+      # (imported from online_meeting.py below). See patches/main.py.
       - ./patches/main.py:/app/src/main.py:ro
+      # New module (not an upstream file): the create_online_meeting tool, which
+      # mints a real Teams link via Microsoft Graph. See patches/online_meeting.py.
+      - ./patches/online_meeting.py:/app/src/online_meeting.py:ro
     healthcheck:
       test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/health', timeout=3)"]
       interval: 30s

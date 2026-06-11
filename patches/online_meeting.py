@@ -1,0 +1,190 @@
+"""Graph-backed Microsoft Teams online-meeting tool (deployment patch).
+
+Bind-mounted into the upstream image at ``/app/src/online_meeting.py`` and wired
+into ``src/main.py``'s ``register_tools()`` by the thin main.py patch. It lives
+in its own file so the main.py patch stays a small import-and-register block.
+
+Why it exists: EWS — and thus the upstream ``create_appointment`` — cannot mint
+a Microsoft Teams join link; only Microsoft Graph can. This tool creates the
+event via Graph (``isOnlineMeeting=true``) so Graph generates a real Teams
+meeting and returns its ``joinUrl``. It reuses the SAME app-only credentials
+already configured for EWS (``EWS_CLIENT_ID`` / ``EWS_CLIENT_SECRET`` /
+``EWS_TENANT_ID``), just requesting a Graph token instead of an EWS one — no new
+creds.
+
+Beyond the EWS Calendars grant, the Azure app must also have the Graph
+application permission ``OnlineMeetings.ReadWrite.All`` AND an application access
+policy covering the target mailbox. Without those, Graph silently creates a
+plain (link-less) event; this tool detects that, rolls the event back, and
+returns an explicit error rather than a false success.
+
+Stdlib only (urllib/json) — no new dependencies. The relative imports resolve
+because this module is mounted inside the image's ``src`` package.
+"""
+
+import os
+import json
+import urllib.request
+import urllib.parse
+import urllib.error
+from datetime import datetime, timezone
+from typing import Any, Dict
+
+from .tools.base import BaseTool
+from .exceptions import ToolExecutionError
+from .utils import format_success_response
+
+GRAPH = "https://graph.microsoft.com/v1.0"
+LOGIN = "https://login.microsoftonline.com"
+
+
+def graph_datetime(value: str) -> Dict[str, str]:
+    """Normalise an ISO-8601 string to Graph's {dateTime, timeZone} in UTC.
+
+    Offset-aware inputs are converted to UTC; naive inputs are assumed UTC
+    (consistent with this deployment's UTC convention — returned times carry
+    +00:00 everywhere else).
+    """
+    parsed = datetime.fromisoformat(str(value).replace("Z", "+00:00"))
+    if parsed.tzinfo is not None:
+        parsed = parsed.astimezone(timezone.utc).replace(tzinfo=None)
+    return {"dateTime": parsed.strftime("%Y-%m-%dT%H:%M:%S"), "timeZone": "UTC"}
+
+
+class CreateOnlineMeetingTool(BaseTool):
+    """Create a calendar event with a real Microsoft Teams meeting link (Graph)."""
+
+    def get_schema(self) -> Dict[str, Any]:
+        return {
+            "name": "create_online_meeting",
+            "description": (
+                "Create a calendar appointment that IS a Microsoft Teams online "
+                "meeting, returning a real Teams join link. Use this instead of "
+                "create_appointment whenever the meeting needs a Teams link. "
+                "Backed by Microsoft Graph (not EWS); times are handled as UTC."
+            ),
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "subject": {"type": "string", "description": "Meeting subject"},
+                    "start_time": {"type": "string", "description": "Start time (ISO 8601, e.g. 2026-06-15T10:00:00+00:00)"},
+                    "end_time": {"type": "string", "description": "End time (ISO 8601)"},
+                    "body": {"type": "string", "description": "Meeting body/agenda (optional). Graph appends the Teams join block to it."},
+                    "location": {"type": "string", "description": "Physical location (optional; the Teams link is added regardless)"},
+                    "attendees": {"type": "array", "items": {"type": "string"}, "description": "Attendee email addresses (optional). NOTE: Graph emails invites on creation."},
+                    "target_mailbox": {"type": "string", "description": "Mailbox to create the meeting in (defaults to the configured EWS_EMAIL). The app's access policy must cover it."},
+                },
+                "required": ["subject", "start_time", "end_time"],
+            },
+        }
+
+    def _token(self) -> str:
+        tenant = os.getenv("EWS_TENANT_ID")
+        cid = os.getenv("EWS_CLIENT_ID")
+        secret = os.getenv("EWS_CLIENT_SECRET")
+        if not (tenant and cid and secret):
+            raise ToolExecutionError(
+                "Graph auth not configured: EWS_TENANT_ID/EWS_CLIENT_ID/EWS_CLIENT_SECRET must be set"
+            )
+        data = urllib.parse.urlencode({
+            "client_id": cid,
+            "client_secret": secret,
+            "scope": "https://graph.microsoft.com/.default",
+            "grant_type": "client_credentials",
+        }).encode()
+        req = urllib.request.Request(f"{LOGIN}/{tenant}/oauth2/v2.0/token", data=data)
+        try:
+            resp = urllib.request.urlopen(req, timeout=30)
+            return json.loads(resp.read())["access_token"]
+        except urllib.error.HTTPError as e:
+            body = e.read().decode("utf-8", "replace")
+            try:
+                err = json.loads(body).get("error_description", body)[:200]
+            except Exception:
+                err = body[:200]
+            raise ToolExecutionError(f"Graph token request failed ({e.code}): {err}")
+
+    def _graph(self, method: str, path: str, token: str, payload=None):
+        body = json.dumps(payload).encode() if payload is not None else None
+        headers = {"Authorization": f"Bearer {token}"}
+        if body is not None:
+            headers["Content-Type"] = "application/json"
+        req = urllib.request.Request(f"{GRAPH}{path}", data=body, headers=headers, method=method)
+        resp = urllib.request.urlopen(req, timeout=45)
+        raw = resp.read()
+        return json.loads(raw) if raw else {}
+
+    async def execute(self, **kwargs) -> Dict[str, Any]:
+        for field in ("subject", "start_time", "end_time"):
+            if not kwargs.get(field):
+                raise ToolExecutionError(f"'{field}' is required")
+        try:
+            start = graph_datetime(kwargs["start_time"])
+            end = graph_datetime(kwargs["end_time"])
+        except ValueError as e:
+            raise ToolExecutionError(f"Invalid ISO-8601 datetime: {e}")
+
+        mailbox = kwargs.get("target_mailbox") or self.ews_client.config.ews_email
+        event = {
+            "subject": kwargs["subject"],
+            "start": start,
+            "end": end,
+            "isOnlineMeeting": True,
+            "onlineMeetingProvider": "teamsForBusiness",
+        }
+        if kwargs.get("body"):
+            event["body"] = {"contentType": "HTML", "content": kwargs["body"]}
+        if kwargs.get("location"):
+            event["location"] = {"displayName": kwargs["location"]}
+        if kwargs.get("attendees"):
+            event["attendees"] = [
+                {"emailAddress": {"address": a}, "type": "required"}
+                for a in kwargs["attendees"]
+            ]
+
+        token = self._token()
+        users = f"/users/{urllib.parse.quote(mailbox)}"
+        try:
+            created = self._graph("POST", f"{users}/events", token, event)
+        except urllib.error.HTTPError as e:
+            body = e.read().decode("utf-8", "replace")[:300]
+            raise ToolExecutionError(f"Graph event create failed ({e.code}): {body}")
+        except urllib.error.URLError as e:
+            raise ToolExecutionError(f"Graph unreachable: {e}")
+
+        online = created.get("onlineMeeting") or {}
+        join_url = online.get("joinUrl")
+        if not (created.get("isOnlineMeeting") and join_url):
+            # Graph silently created a link-less event → missing
+            # OnlineMeetings.ReadWrite.All and/or the application access policy.
+            # Roll the event back so we don't leave a broken meeting behind,
+            # then fail loudly instead of returning a false success.
+            eid = created.get("id")
+            rolled_back = False
+            if eid:
+                try:
+                    self._graph("DELETE", f"{users}/events/{urllib.parse.quote(eid)}", token)
+                    rolled_back = True
+                except Exception:
+                    pass
+            raise ToolExecutionError(
+                "Event was created but Graph did not generate a Teams link. The "
+                "Azure app is missing the Graph application permission "
+                "'OnlineMeetings.ReadWrite.All' and/or an application access policy "
+                "for this mailbox. "
+                + ("The link-less event was rolled back."
+                   if rolled_back
+                   else f"Could not roll back the event (id={eid}); remove it manually.")
+            )
+
+        self.logger.info(f"Created Teams online meeting: {kwargs['subject']}")
+        return format_success_response(
+            "Teams online meeting created successfully",
+            item_id=created.get("id"),
+            subject=created.get("subject"),
+            start_time=kwargs["start_time"],
+            end_time=kwargs["end_time"],
+            join_url=join_url,
+            web_link=created.get("webLink"),
+            mailbox=mailbox,
+        )

@@ -28,6 +28,29 @@ Create a calendar appointment or meeting with attendees.
 | `inline_attachments` | array |  | Attachments as base64-encoded content. Use when file paths are not accessible (e.g. in cloud/Docker environments). |
 | `target_mailbox` | string |  | Email address to operate on (requires impersonation/delegate access) |
 
+### `mcp_outlook_create_online_meeting`
+
+Create a calendar appointment that **is a Microsoft Teams online meeting** and
+returns a real Teams join link. **Use this instead of `create_appointment`
+whenever the meeting needs a Teams link** — `create_appointment` (EWS) cannot
+generate one. Backed by Microsoft Graph; times handled as UTC. The join link is
+returned as `join_url` in the result.
+
+| param | type | req | notes |
+|---|---|---|---|
+| `subject` | string | ✓ | Meeting subject |
+| `start_time` | string | ✓ | Start time (ISO 8601, e.g. `2026-06-15T10:00:00+00:00`) |
+| `end_time` | string | ✓ | End time (ISO 8601) |
+| `body` | string |  | Meeting body/agenda (optional). Graph appends the Teams join block to it. |
+| `location` | string |  | Physical location (optional; the Teams link is added regardless) |
+| `attendees` | array |  | Attendee email addresses (optional). **Graph emails invites on creation.** |
+| `target_mailbox` | string |  | Mailbox to create the meeting in (defaults to the configured mailbox) |
+
+> If the deployment's Azure app lacks the Graph `OnlineMeetings.ReadWrite.All`
+> permission + application access policy, this tool fails with an explicit error
+> (and rolls the event back) rather than creating a link-less meeting. In that
+> case fall back to `create_appointment` or surface the error to the operator.
+
 ### `mcp_outlook_get_calendar`
 
 Retrieve calendar events for a date range.

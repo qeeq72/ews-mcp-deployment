@@ -8,3 +8,7 @@ data/*
 !data/.keep
 logs/*
 !logs/.keep
+
+# Python bytecode (e.g. from byte-compiling patches/ locally)
+__pycache__/
+*.pyc

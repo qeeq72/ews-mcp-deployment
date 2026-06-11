@@ -859,6 +859,18 @@ class EWSMCPServer:
             executor_schema = executor.get_schema()
             self.tools[executor_schema["name"]] = executor
 
+        # --- PATCH: register Graph-backed Teams online-meeting tool ------------
+        # create_online_meeting mints a real Teams link via Microsoft Graph —
+        # something EWS cannot do. Implementation lives in the bind-mounted
+        # online_meeting.py (kept out of this file so the patch stays thin).
+        # Rides the calendar group toggle; the DISABLED_TOOLS blocklist below
+        # can still drop it by name.
+        if self.settings.enable_calendar:
+            from .online_meeting import CreateOnlineMeetingTool
+            _om_tool = CreateOnlineMeetingTool(self.ews_client)
+            self.tools[_om_tool.get_schema()["name"]] = _om_tool
+        # --- END PATCH ---------------------------------------------------------
+
         # --- PATCH: deployment-level per-tool blocklist ------------------------
         # Upstream only gates tools by group (ENABLE_* flags); this adds per-tool
         # granularity. DISABLED_TOOLS is a comma-separated list of tool names to
