@@ -43,6 +43,9 @@ Update an existing contact.
 
 ### `mcp_outlook_delete_contact`
 
+> **Disabled by default** in this deployment (in `DISABLED_TOOLS`, safety policy).
+> Calls return 404.
+
 Delete a contact.
 
 | param | type | req | notes |
@@ -123,6 +126,10 @@ List mailbox folder hierarchy.
 
 ### `mcp_outlook_find_folder`
 
+> **Disabled by default** in this deployment (in `DISABLED_TOOLS`): it traverses
+> non-IPM folders, which app-only OAuth is refused ("Not allowed to access Non
+> IPM folder"). Calls return 404. Use `list_folders` to locate folders.
+
 Find folder candidates by name/path with exact, prefix, contains, or fuzzy matching.
 
 | param | type | req | notes |
@@ -137,6 +144,10 @@ Find folder candidates by name/path with exact, prefix, contains, or fuzzy match
 | `target_mailbox` | string |  | Email address to operate on (requires impersonation/delegate access) |
 
 ### `mcp_outlook_manage_folder`
+
+> **Disabled by default** in this deployment (in `DISABLED_TOOLS`): create/rename/
+> delete/move all traverse non-IPM folders, which app-only OAuth is refused
+> ("Not allowed to access Non IPM folder"). Calls return 404.
 
 Create, delete, rename, or move a mailbox folder.
 

@@ -172,7 +172,7 @@ These live in **`.env`** (per-deployment values and secrets).
 |---|---|---|
 | `EWS_SERVER_URL` | `https://outlook.office365.com/EWS/Exchange.asmx` | The EWS endpoint. Fixed and well-known for Office 365; change only for on-prem/other clouds. |
 | `TIMEZONE` | `UTC` | **Fallback only**, applied to *naive* datetimes (no offset). Returned times carry `+00:00`. The user roams across time zones, so clients should always send offset-aware ISO 8601 (e.g. `2026-06-10T09:00:00+05:00`) and convert UTC back to the user's local zone on display. `UTC` keeps any accidental naive value unambiguous. Must be an **IANA name** (`UTC`, `Europe/Moscow`), never an offset like `UTC+03:00`. |
-| `DISABLED_TOOLS` | `delete_email,delete_contact` | **Per-tool blocklist** — comma-separated tool names dropped at startup. This is the *only* per-tool knob; the `ENABLE_*` flags below are group-level. Enforced server-side by [patches/main.py](patches/main.py): listed tools are removed before any client sees them in `tools/list`, so it applies to every client at once. The default blocks the two highest-risk deletes; add `delete_appointment` / `delete_task` / `delete_attachment` to block more, or leave empty to disable nothing. |
+| `DISABLED_TOOLS` | `delete_email,delete_contact,find_folder,manage_folder,search_by_conversation` | **Per-tool blocklist** — comma-separated tool names dropped at startup. This is the *only* per-tool knob; the `ENABLE_*` flags below are group-level. Enforced server-side by [patches/main.py](patches/main.py): listed tools are removed before any client sees them in `tools/list`, so it applies to every client at once. The default blocks two things: (1) the two highest-risk deletes (`delete_email`, `delete_contact`); (2) three tools that **can't work under app-only OAuth** — `find_folder`, `manage_folder`, and `search_by_conversation` all traverse non-IPM folders, which app-only is refused ("Not allowed to access Non IPM folder"), so they only ever error (`list_folders` works and stays enabled). On delegate/broader access, drop those three. Add `delete_appointment` / `delete_task` / `delete_attachment` to block more, or leave empty to disable nothing. |
 
 ### Optional — tuning and feature toggles
 
@@ -245,7 +245,9 @@ Microsoft Teams join link — that is a Microsoft Graph capability, not an EWS
 one. The [patches/main.py](patches/main.py) patch adds a separate
 `create_online_meeting` tool that creates the event through Graph with
 `isOnlineMeeting: true`, so Graph generates a real Teams meeting and returns its
-`join_url`.
+`join_url`. The returned `item_id` is an **EWS** id (resolved right after
+creation), so it works directly with `update_appointment` / `delete_appointment`
+— the raw Graph id comes back as `graph_event_id`.
 
 It reuses the **same app-only credentials** as EWS (`EWS_CLIENT_ID` /
 `EWS_CLIENT_SECRET` / `EWS_TENANT_ID`) — **no new credentials and no new `.env`

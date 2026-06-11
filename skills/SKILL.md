@@ -50,7 +50,7 @@ side, base64-encode it, and pass the string — see the attachment workflow belo
 **Email — read & search**
 - `read_emails` — list a folder (default inbox); supports `unread_only`, `format`, `trim_quoted`.
 - `search_emails` — `mode`: `quick` | `advanced` (multi-folder, sort, categories) | `full_text` (subject/body/attachments).
-- `search_by_conversation` — every message in a thread (defaults to all folders).
+- `search_by_conversation` — every message in a thread. **Disabled by default** in this deployment (it enumerates mail folders, which app-only OAuth is refused). Use `search_emails` / `read_emails` instead.
 - `semantic_search_emails` — natural-language similarity search. **Disabled in this deployment** (AI is off); only registered when the server runs with AI enabled.
 - `get_email_details` — full single message by id.
 - `get_emails_bulk` — many messages by id in one round-trip (cheap).
@@ -61,7 +61,7 @@ side, base64-encode it, and pass the string — see the attachment workflow belo
 - `reply_email` / `forward_email` — thread-preserving reply / forward.
 - `create_draft` / `create_reply_draft` / `create_forward_draft` — leave a draft for human review (no send).
 - `update_email` — read flag, follow-up flag, categories, importance.
-- `move_email` / `copy_email` / `delete_email` (soft by default; `permanent` to purge).
+- `move_email` / `copy_email`. (`delete_email` is **disabled by default** in this deployment via `DISABLED_TOOLS` — safety policy; move to the Deleted Items folder instead.)
 
 **Calendar**
 - `get_calendar` — events for a range (default 7 days ahead, max 90). Each event includes `is_online_meeting` + `join_url` (the Teams call link, or `null`).
@@ -74,7 +74,7 @@ side, base64-encode it, and pass the string — see the attachment workflow belo
 **Contacts & people**
 - `find_person` — search GAL / personal contacts / email history / domain.
 - `analyze_contacts` — communication history, top contacts, VIPs, dormant, by-domain.
-- `create_contact` / `update_contact` / `delete_contact`.
+- `create_contact` / `update_contact`. (`delete_contact` is **disabled by default** via `DISABLED_TOOLS` — safety policy.)
 
 **Tasks**
 - `get_tasks`, `create_task`, `update_task`, `complete_task`, `delete_task`.
@@ -86,7 +86,8 @@ side, base64-encode it, and pass the string — see the attachment workflow belo
 - `delete_attachment`, `attach_email_to_draft` (embed one email inside a draft).
 
 **Folders**
-- `list_folders`, `find_folder` (exact/prefix/contains/fuzzy), `manage_folder` (create/delete/rename/move).
+- `list_folders` — list the mailbox folder tree. Works.
+- `find_folder` (exact/prefix/contains/fuzzy) and `manage_folder` (create/delete/rename/move) are **disabled by default** in this deployment: both traverse non-IPM folders, which app-only OAuth is refused ("Not allowed to access Non IPM folder"). Use `list_folders` to locate folders.
 
 **Out-of-office**
 - `oof_settings` — get/set Exchange auto-reply (Enabled/Scheduled/Disabled).
@@ -180,7 +181,7 @@ mcp_outlook_approve(approval_id=id); mcp_outlook_execute_approved_action(approva
 - **When `read_attachment` returns empty content after base64 attach:** the base64 was either truncated mid-stream (parameter cap) or the HTML included scripts/images that don't extract as text. Always verify with `read_attachment` after attaching.
 - **Downloading web content to attach** — the MCP server cannot see agent-local file paths. Workflow: fetch content via `terminal` (curl) or `browser_console` → write as compact text locally → read + base64-encode in `execute_code` → pass `file_content` to `add_attachment`. Keep attachments under ~3KB base64 (~2KB raw text).
 - `approve` does **not** execute — you must call `execute_approved_action` afterward (two-step by design).
-- `delete_email` is a soft delete (Deleted Items) unless `permanent=true`.
+- `delete_email` / `delete_contact` are **disabled by default** (`DISABLED_TOOLS`) and return 404 — to remove a message, `move_email` it to Deleted Items.
 - `configure_oof_policy` only *stores* a policy; it does not turn OOF on — pair with `oof_settings(action='set')`.
 - Reserved memory namespaces (`approval`, `rule`, `oof.policy`) are refused by `memory_set`/`memory_delete` — use the dedicated tools.
-- Don't fabricate IDs or folder paths; resolve them first with a search/list/`find_folder` call.
+- Don't fabricate IDs or folder paths; resolve them first with a `search_emails` / `read_emails` / `list_folders` call.

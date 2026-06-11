@@ -36,6 +36,12 @@ whenever the meeting needs a Teams link** — `create_appointment` (EWS) cannot
 generate one. Backed by Microsoft Graph; times handled as UTC. The join link is
 returned as `join_url` in the result.
 
+The returned `item_id` is an **EWS** id (resolved automatically after creation),
+so it works directly with `update_appointment` / `delete_appointment` /
+`respond_to_meeting` — same as `create_appointment`. The raw Graph id is also
+returned as `graph_event_id`, and `id_format` tells you which form `item_id` took
+(`ews`, or `graph` as a fallback if EWS resolution failed).
+
 | param | type | req | notes |
 |---|---|---|---|
 | `subject` | string | ✓ | Meeting subject |

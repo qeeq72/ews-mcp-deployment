@@ -151,6 +151,9 @@ Fetch multiple emails by ID in one EWS round-trip. Uses exchangelib's account.fe
 
 ### `mcp_outlook_delete_email`
 
+> **Disabled by default** in this deployment (in `DISABLED_TOOLS`, safety policy).
+> Calls return 404. To remove a message, `move_email` it to the Deleted Items folder.
+
 Delete an email by ID. Default is soft delete (moves to Deleted Items). Set ``permanent`` (or ``hard_delete`` alias) true to bypass Trash and remove permanently.
 
 | param | type | req | notes |
@@ -307,6 +310,10 @@ Attach an existing email as an embedded message to a draft in the Drafts folder.
 | `target_mailbox` | string |  | Email address to operate on (requires impersonation/delegate access) |
 
 ### `mcp_outlook_search_by_conversation`
+
+> **Disabled by default** in this deployment (in `DISABLED_TOOLS`): it walks every
+> mail folder under `account.root`, which app-only OAuth is refused ("No mail
+> folders available to search"). Calls return 404. Use `search_emails` instead.
 
 Find every email sharing a conversation thread. Defaults to searching ALL mail folders (recursively from root) so archive / labelled messages are included. Pass ``include_all_folders=false`` + ``search_scope`` to restrict the scope.
 

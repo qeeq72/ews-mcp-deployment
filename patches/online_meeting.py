@@ -32,7 +32,7 @@ from typing import Any, Dict
 
 from .tools.base import BaseTool
 from .exceptions import ToolExecutionError
-from .utils import format_success_response
+from .utils import format_success_response, parse_datetime_tz_aware, ews_id_to_str
 
 GRAPH = "https://graph.microsoft.com/v1.0"
 LOGIN = "https://login.microsoftonline.com"
@@ -178,9 +178,20 @@ class CreateOnlineMeetingTool(BaseTool):
             )
 
         self.logger.info(f"Created Teams online meeting: {kwargs['subject']}")
+
+        # Graph returns a Graph-format event id, which the EWS-based
+        # delete_appointment / update_appointment / respond_to_meeting tools
+        # reject ("ErrorInvalidIdMalformed"). Resolve the matching EWS item id
+        # via the same EWS account the other tools use, so item_id is usable by
+        # them — exactly like create_appointment. (translateExchangeIds is denied
+        # to app-only, so we look the event up by subject within its time slot.)
+        ews_item_id = self._resolve_ews_id(mailbox, kwargs)
+
         return format_success_response(
             "Teams online meeting created successfully",
-            item_id=created.get("id"),
+            item_id=ews_item_id or created.get("id"),
+            id_format="ews" if ews_item_id else "graph",
+            graph_event_id=created.get("id"),
             subject=created.get("subject"),
             start_time=kwargs["start_time"],
             end_time=kwargs["end_time"],
@@ -188,3 +199,25 @@ class CreateOnlineMeetingTool(BaseTool):
             web_link=created.get("webLink"),
             mailbox=mailbox,
         )
+
+    def _resolve_ews_id(self, mailbox, kwargs):
+        """Find the just-created event in EWS and return its EWS item id.
+
+        Graph and EWS hit the same Exchange Online store, so the event is
+        immediately visible to EWS. Matches by subject within the event's own
+        start/end window (the same ``calendar.view`` get_calendar uses). Returns
+        None on any failure — the caller falls back to the Graph id.
+        """
+        try:
+            account = self.ews_client.get_account(kwargs.get("target_mailbox"))
+            start = parse_datetime_tz_aware(kwargs["start_time"])
+            end = parse_datetime_tz_aware(kwargs["end_time"])
+            subject = kwargs["subject"]
+            match = None
+            for item in account.calendar.view(start=start, end=end).only("id", "subject", "start"):
+                if (getattr(item, "subject", "") or "") == subject:
+                    match = item  # last match wins → the most recently created
+            return ews_id_to_str(match.id) if match is not None else None
+        except Exception as e:  # never let id-resolution break a successful create
+            self.logger.warning(f"create_online_meeting: EWS id resolution failed: {e}")
+            return None
