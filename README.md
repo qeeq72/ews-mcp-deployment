@@ -199,15 +199,19 @@ bind-mounted read-only over `/app/src/` in compose:
 - [patches/ews_client.py](patches/ews_client.py) — tests the connection via
   `account.inbox.total_count` instead of `account.root.tree()`, which app-only
   OAuth can't traverse ("Not allowed to access Non IPM folder.").
-- [patches/main.py](patches/main.py) — a copy of the upstream file with two
+- [patches/main.py](patches/main.py) — a copy of the upstream file with four
   small inserted blocks (each marked `--- PATCH … --- END PATCH ---`):
   - a **per-tool blocklist** via the `DISABLED_TOOLS` env var (see below);
     upstream only toggles tools by group (`ENABLE_*`), this drops individual
     tools for every client at once.
   - registration of the **Teams-aware calendar tools** — just imports +
     register: it adds `create_online_meeting` and replaces `get_calendar` with
-    the join-link-aware version. The implementations live in the two modules
-    below.
+    the join-link-aware version. The implementations live in the modules below.
+  - registration of the **email archiving tool** — imports + registers
+    `archive_email` (implementation in the module below).
+  - the **folder-resolver monkey-patch** — imports `folder_resolve_patch` and
+    calls `apply()`, swapping the upstream folder resolver for an
+    app-only-safe one (implementation in the module below).
 - [patches/online_meeting.py](patches/online_meeting.py) — a **new module** (not
   an upstream file) implementing `create_online_meeting`, which mints a real
   **Microsoft Teams** join link. EWS (and thus `create_appointment`) cannot
@@ -225,16 +229,45 @@ bind-mounted read-only over `/app/src/` in compose:
   to every returned event. Works for any Teams meeting (this server, Outlook,
   anyone); the EWS `item_id` is preserved so `update`/`delete_appointment` still
   work. Stdlib + exchangelib only.
+- [patches/archive_email.py](patches/archive_email.py) — a **new module** (not an
+  upstream file) implementing `archive_email`, which moves a message to the
+  mailbox's **standard one-click Archive** folder — the exact folder Outlook's
+  Archive button uses. Upstream has no archive tool, and `move_email`/
+  `manage_folder` can't reach it under app-only OAuth: they *enumerate* folders
+  via `Folder.children` / `account.root`, which builds exchangelib's root map and
+  hits non-IPM system folders ("Not allowed to access Non IPM folder."). The
+  Archive folder has the EWS **distinguished id `archive`** (locale-proof — its
+  display name here is `Архив`, and matching by the English name would create a
+  duplicate), so the tool fetches it with a direct `GetFolder` and moves the
+  message there — no enumeration, no `CreateFolder`, no Graph. Stdlib +
+  exchangelib only.
+- [patches/folder_resolve_patch.py](patches/folder_resolve_patch.py) — a **new
+  module** (not an upstream file) that **monkey-patches** the shared
+  `resolve_folder_for_account` helper. Upstream resolves a folder name/path by
+  walking `.children` / `account.root`, which builds the root map and hits the
+  same non-IPM wall — so `read_emails`/`move_email`/`search_emails` failed on
+  subfolders and custom folders (e.g. reading back the Archive). The replacement
+  reaches folders via direct `GetFolder` (standard folders + `msg_folder_root`)
+  and the `FindFolder` service; it also maps `archive`/`Архив` to the standard
+  one-click Archive by its distinguished id. `apply()` rebinds it in the three
+  modules that reference it. Also lifts the old limit — top-level custom folders
+  now resolve. Stdlib + exchangelib only.
 
 **After bumping the image tag**, re-extract the upstream originals
 (`docker run --rm --entrypoint sh <image> -c "cat /app/src/auth.py"`) and
 re-apply the `auth.py` / `ews_client.py` fixes if upstream changed those files.
-`main.py` is the full upstream file with the two inserted blocks — re-extract it
+`main.py` is the full upstream file with the four inserted blocks — re-extract it
 and re-insert those blocks so you don't pin a stale `main.py`. `online_meeting.py`
 is self-contained (depends only on the image's `BaseTool` / `exceptions` /
 `utils`); `calendar_links.py` subclasses the upstream `GetCalendarTool` and
 mirrors its EWS query, so after a bump confirm those interfaces still exist and
 that the upstream `get_calendar` query hasn't gained fields you want to keep.
+`archive_email.py` fetches the `archive` distinguished folder via a
+`WellknownFolder` subclass + `get_distinguished`; `folder_resolve_patch.py` uses
+`FolderCollection.find_folders` on `account.msg_folder_root` plus that same
+lookup. After a bump confirm those exchangelib interfaces still exist, EWS still
+honours the `archive` distinguished id, and `resolve_folder_for_account` still
+lives in `email_tools.py`.
 
 ---
 

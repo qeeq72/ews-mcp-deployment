@@ -878,6 +878,32 @@ class EWSMCPServer:
             self.tools[_cal_tool.get_schema()["name"]] = _cal_tool
         # --- END PATCH ---------------------------------------------------------
 
+        # --- PATCH: app-only-safe email archiving ------------------------------
+        # Upstream has no archive tool, and move_email/manage_folder can't reach a
+        # top-level Archive folder under app-only OAuth (they enumerate via
+        # account.root -> Root._folders_map -> "Not allowed to access Non IPM
+        # folder"). archive_email get-or-creates a real top-level Archive folder
+        # under account.msg_folder_root (reached by direct GetFolder + FindFolder/
+        # CreateFolder services, no map) and moves the message there. New tool;
+        # the DISABLED_TOOLS blocklist below can still drop it by name.
+        if self.settings.enable_email:
+            from .archive_email import ArchiveEmailTool
+            _arch_tool = ArchiveEmailTool(self.ews_client)
+            self.tools[_arch_tool.get_schema()["name"]] = _arch_tool
+        # --- END PATCH ---------------------------------------------------------
+
+        # --- PATCH: app-only-safe folder resolver (monkey-patch) ---------------
+        # Upstream resolve_folder_for_account walks .children / account.root to
+        # resolve a folder name/path, building Root._folders_map (deep root
+        # traversal -> non-IPM error under app-only OAuth). This rebinds it to a
+        # FindFolder-service-based resolver (anchored on msg_folder_root via direct
+        # GetFolder) so read_emails / move_email / search_emails / rule
+        # destinations can reach subfolders and top-level custom folders (e.g.
+        # reading back the Archive folder). See folder_resolve_patch.py.
+        from . import folder_resolve_patch
+        folder_resolve_patch.apply()
+        # --- END PATCH ---------------------------------------------------------
+
         # --- PATCH: deployment-level per-tool blocklist ------------------------
         # Upstream only gates tools by group (ENABLE_* flags); this adds per-tool
         # granularity. DISABLED_TOOLS is a comma-separated list of tool names to
