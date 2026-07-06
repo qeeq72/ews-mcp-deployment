@@ -88,6 +88,7 @@ side, base64-encode it, and pass the string — see the attachment workflow belo
 **Folders**
 - `list_folders` — list the mailbox folder tree. Works.
 - `find_folder` (exact/prefix/contains/fuzzy) and `manage_folder` (create/delete/rename/move) are **disabled by default** in this deployment: both traverse non-IPM folders, which app-only OAuth is refused ("Not allowed to access Non IPM folder"). Use `list_folders` to locate folders.
+- `archive_email` — archive a message out of the Inbox into the mailbox's **standard Archive folder** (the one Outlook's one-click Archive uses; resolved by its EWS distinguished id, so it's correct on any mailbox language — e.g. `Архив`). This is the correct way to archive here — **do not** fall back to marking-read + a category and leaving the message in the Inbox. Read it back with `read_emails folder=Archive` (subfolder/custom-folder reads work in this deployment via a folder-resolver patch).
 
 **Out-of-office**
 - `oof_settings` — get/set Exchange auto-reply (Enabled/Scheduled/Disabled).

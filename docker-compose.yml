@@ -49,6 +49,16 @@ services:
       # New module (not an upstream file): get_calendar override that adds each
       # event's Teams join_url (upstream omits it). See patches/calendar_links.py.
       - ./patches/calendar_links.py:/app/src/calendar_links.py:ro
+      # New module (not an upstream file): archive_email tool. Archives mail by
+      # moving it to a real top-level Archive folder under msg_folder_root without
+      # enumerating non-IPM folders (which app-only OAuth can't read).
+      # See patches/archive_email.py.
+      - ./patches/archive_email.py:/app/src/archive_email.py:ro
+      # New module (not an upstream file): monkey-patches resolve_folder_for_account
+      # with a FindFolder-based resolver so read_emails/move_email/search can reach
+      # subfolders and top-level custom folders under app-only OAuth (upstream walks
+      # account.root -> non-IPM). See patches/folder_resolve_patch.py.
+      - ./patches/folder_resolve_patch.py:/app/src/folder_resolve_patch.py:ro
     healthcheck:
       test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/health', timeout=3)"]
       interval: 30s
