@@ -2,15 +2,18 @@
 
 A small **deployment wrapper** around the third-party [`ews-mcp`](https://github.com/azizmazrou/ews-mcp)
 image — an MCP server that bridges a Microsoft Outlook / Exchange (Office 365)
-mailbox to MCP clients (Claude Desktop, Claude Code, etc.) over an SSE endpoint.
+mailbox to MCP clients (Claude Desktop, Claude Code, etc.) over an HTTP transport
+— SSE and/or Streamable-HTTP, selected by `MCP_TRANSPORT`.
 
 There is no application source here. The repo only carries the operational
-artifacts: [docker-compose.yml](docker-compose.yml), two upstream bug-fix
-[patches/](patches/), an `.env` template, and the client-side usage
+artifacts: [docker-compose.yml](docker-compose.yml), the upstream bug-fix /
+capability [patches/](patches/), an `.env` template, and the client-side usage
 [skills/](skills/).
 
-The server is published at `http://127.0.0.1:8000/sse` (loopback only) and
-consumed by a client via a `Bearer` token (see [Connect a client](#4-connect-a-client)).
+The server is published on `http://127.0.0.1:8000` (loopback only). The default
+deployment (`MCP_TRANSPORT=all`) serves **both** the SSE endpoint (`/sse` +
+`/messages`) and the Streamable-HTTP endpoint (`/mcp`) at once; a client connects
+to whichever it supports with a `Bearer` token (see [Connect a client](#4-connect-a-client)).
 
 ---
 
@@ -65,21 +68,22 @@ openssl rand -hex 32
 
 ### 4. Connect a client
 
-This is a **standard MCP-over-SSE server** — the connection contract is the same
-for any MCP client (Claude Desktop, Claude Code, a custom agent like Hermes,
-etc.). Only the config *syntax* differs per client. Every client needs exactly
-three things:
+This is a **standard MCP HTTP server** — the connection contract is the same for
+any MCP client (Claude Desktop, Claude Code, a custom agent like Hermes,
+Paperclip, etc.). Under the default `MCP_TRANSPORT=all` both transports are live,
+so pick whichever your client supports. Only the config *syntax* differs per
+client. Every client needs three things:
 
-| Parameter | Value |
-|---|---|
-| Transport | `sse` |
-| URL | `http://127.0.0.1:8000/sse` |
-| Auth header | `Authorization: Bearer <your MCP_API_KEY>` |
+| Parameter | SSE | Streamable-HTTP |
+|---|---|---|
+| Transport | `sse` | `http` (a.k.a. `streamable-http`) |
+| URL | `http://127.0.0.1:8000/sse` | `http://127.0.0.1:8000/mcp` |
+| Auth header | `Authorization: Bearer <your MCP_API_KEY>` | same |
 
 The bound URL alone is **not** enough — the `Bearer` header is mandatory or the
 server rejects the connection.
 
-**Claude family** (`.mcp.json`, gitignored):
+**Claude family** (`.mcp.json`, gitignored) — SSE:
 
 ```json
 {
@@ -93,9 +97,28 @@ server rejects the connection.
 }
 ```
 
-**Any other agent (e.g. Hermes):** register an SSE MCP server using whatever
-configuration mechanism that agent provides, plugging in the same three values
-above. There is no Claude-specific magic in the endpoint.
+…or Streamable-HTTP (`"type": "http"`, `url` ending in `/mcp`):
+
+```json
+{
+  "mcpServers": {
+    "ews": {
+      "type": "http",
+      "url": "http://127.0.0.1:8000/mcp",
+      "headers": { "Authorization": "Bearer <your MCP_API_KEY>" }
+    }
+  }
+}
+```
+
+**Any other agent (e.g. Hermes, Paperclip):** register an MCP server (SSE or
+Streamable-HTTP) using whatever configuration mechanism that agent provides,
+plugging in the matching URL + the same `Bearer` header. There is no
+Claude-specific magic in the endpoint.
+
+> To run a single transport instead of both, set `MCP_TRANSPORT` in
+> [docker-compose.yml](docker-compose.yml) to `sse`, `streamable-http`, or
+> `stdio` (see [Environment variables](#environment-variables)).
 
 > **⚠️ Networking — read this if the client runs elsewhere.** The port is
 > published on the host as `127.0.0.1:8000`, i.e. the host's loopback. `127.0.0.1`
@@ -126,8 +149,9 @@ curl http://127.0.0.1:8000/health   # → HTTP 200 when ready
 docker compose down         # stop
 ```
 
-A healthy start logs `✓ Successfully connected to Exchange` and
-`Server ready - listening on http://0.0.0.0:8000`.
+A healthy start logs `✓ Successfully connected to Exchange` and (under the default
+`all` transport) `Server ready - SSE (/sse) + Streamable-HTTP (/mcp) on
+http://0.0.0.0:8000`.
 
 ---
 
@@ -171,6 +195,7 @@ These live in **`.env`** (per-deployment values and secrets).
 | Variable | Default | Why it matters |
 |---|---|---|
 | `EWS_SERVER_URL` | `https://outlook.office365.com/EWS/Exchange.asmx` | The EWS endpoint. Fixed and well-known for Office 365; change only for on-prem/other clouds. |
+| `MCP_TRANSPORT` | `all` | Which MCP transport(s) to serve. `all` (default) = SSE (`/sse`+`/messages`) **and** Streamable-HTTP (`/mcp`) on the one port at once; `sse` / `streamable-http` / `stdio` run a single one. **Set in [docker-compose.yml](docker-compose.yml)** (its `environment:` overrides `.env`), not in `.env`. |
 | `TIMEZONE` | `UTC` | **Fallback only**, applied to *naive* datetimes (no offset). Returned times carry `+00:00`. The user roams across time zones, so clients should always send offset-aware ISO 8601 (e.g. `2026-06-10T09:00:00+05:00`) and convert UTC back to the user's local zone on display. `UTC` keeps any accidental naive value unambiguous. Must be an **IANA name** (`UTC`, `Europe/Moscow`), never an offset like `UTC+03:00`. |
 | `DISABLED_TOOLS` | `delete_email,delete_contact,find_folder,manage_folder,search_by_conversation` | **Per-tool blocklist** — comma-separated tool names dropped at startup. This is the *only* per-tool knob; the `ENABLE_*` flags below are group-level. Enforced server-side by [patches/main.py](patches/main.py): listed tools are removed before any client sees them in `tools/list`, so it applies to every client at once. The default blocks two things: (1) the two highest-risk deletes (`delete_email`, `delete_contact`); (2) three tools that **can't work under app-only OAuth** — `find_folder`, `manage_folder`, and `search_by_conversation` all traverse non-IPM folders, which app-only is refused ("Not allowed to access Non IPM folder"), so they only ever error (`list_folders` works and stays enabled). On delegate/broader access, drop those three. Add `delete_appointment` / `delete_task` / `delete_attachment` to block more, or leave empty to disable nothing. |
 
@@ -199,8 +224,14 @@ bind-mounted read-only over `/app/src/` in compose:
 - [patches/ews_client.py](patches/ews_client.py) — tests the connection via
   `account.inbox.total_count` instead of `account.root.tree()`, which app-only
   OAuth can't traverse ("Not allowed to access Non IPM folder.").
-- [patches/main.py](patches/main.py) — a copy of the upstream file with four
-  small inserted blocks (each marked `--- PATCH … --- END PATCH ---`):
+- [patches/config.py](patches/config.py) — a copy of the upstream file with two
+  `# PATCH` edits: widens the `mcp_transport` pydantic `Literal` to also accept
+  `"streamable-http"` and `"all"` (without it, pydantic rejects those values in
+  `Settings.__init__` before `main.py` runs), and extends the
+  non-loopback-requires-`MCP_API_KEY` guard (previously `sse`-only) to those
+  transports.
+- [patches/main.py](patches/main.py) — a copy of the upstream file with six
+  inserted blocks (each marked `--- PATCH … --- END PATCH ---`):
   - a **per-tool blocklist** via the `DISABLED_TOOLS` env var (see below);
     upstream only toggles tools by group (`ENABLE_*`), this drops individual
     tools for every client at once.
@@ -212,6 +243,13 @@ bind-mounted read-only over `/app/src/` in compose:
   - the **folder-resolver monkey-patch** — imports `folder_resolve_patch` and
     calls `apply()`, swapping the upstream folder resolver for an
     app-only-safe one (implementation in the module below).
+  - **transport selection** — reads `MCP_TRANSPORT` and routes
+    `streamable-http` / `all` to the new method below, leaving the upstream
+    `stdio` / `sse` branches intact.
+  - the **`run_streamable_http()` method** — serves Streamable-HTTP (`/mcp`) via
+    the SDK's `StreamableHTTPSessionManager`, and (in `all` mode) the SSE
+    endpoints on the same port, driving the same low-level server. `run_sse()`
+    is left untouched, so existing `/sse` clients carry zero risk.
 - [patches/online_meeting.py](patches/online_meeting.py) — a **new module** (not
   an upstream file) implementing `create_online_meeting`, which mints a real
   **Microsoft Teams** join link. EWS (and thus `create_appointment`) cannot
@@ -255,9 +293,12 @@ bind-mounted read-only over `/app/src/` in compose:
 
 **After bumping the image tag**, re-extract the upstream originals
 (`docker run --rm --entrypoint sh <image> -c "cat /app/src/auth.py"`) and
-re-apply the `auth.py` / `ews_client.py` fixes if upstream changed those files.
-`main.py` is the full upstream file with the four inserted blocks — re-extract it
-and re-insert those blocks so you don't pin a stale `main.py`. `online_meeting.py`
+re-apply the `auth.py` / `ews_client.py` / `config.py` fixes if upstream changed
+those files (for `config.py`, if upstream already accepts `streamable-http` you
+can drop that patch; also confirm `StreamableHTTPSessionManager` still exists in
+the image's `mcp` SDK). `main.py` is the full upstream file with the six inserted
+blocks — re-extract it and re-insert those blocks so you don't pin a stale
+`main.py`. `online_meeting.py`
 is self-contained (depends only on the image's `BaseTool` / `exceptions` /
 `utils`); `calendar_links.py` subclasses the upstream `GetCalendarTool` and
 mirrors its EWS query, so after a bump confirm those interfaces still exist and
