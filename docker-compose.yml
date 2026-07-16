@@ -20,7 +20,11 @@ services:
       # Transport / server config — fixed for this deployment (override .env).
       EWS_AUTODISCOVER: "true"
       MCP_SERVER_NAME: "ews"
-      MCP_TRANSPORT: "sse"
+      # "all" = SSE (/sse + /messages) AND Streamable-HTTP (/mcp) served
+      # concurrently on this one port by patches/main.py. Legacy /sse clients
+      # (e.g. Claude Desktop) and /mcp clients (Hermes/Paperclip) work at once.
+      # Other values: "sse", "streamable-http", "stdio" (one at a time).
+      MCP_TRANSPORT: "all"
       # Must be 0.0.0.0 for Docker port forwarding; the ports mapping below
       # binds it to 127.0.0.1 on the host.
       MCP_HOST: "0.0.0.0"
@@ -33,6 +37,10 @@ services:
     volumes:
       - ./data:/app/data
       - ./logs:/app/logs
+      # Patch: extends mcp_transport Literal with "streamable-http" (pydantic
+      # rejects it otherwise, before main.py runs) and widens the non-loopback
+      # API-key guard to that transport. See patches/config.py.
+      - ./patches/config.py:/app/src/config.py:ro
       # Patch: upstream auth.py passes a str to OAuth2Credentials(identity=...),
       # which exchangelib requires to be an Identity object. See patches/auth.py.
       - ./patches/auth.py:/app/src/auth.py:ro

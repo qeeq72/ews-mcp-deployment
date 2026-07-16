@@ -1002,8 +1002,29 @@ class EWSMCPServer:
                 }
             )
 
-            # Start server based on transport type
-            if self.settings.mcp_transport == "stdio":
+            # --- PATCH: transport selection incl. Streamable-HTTP ---------------
+            # Upstream config.py types mcp_transport as Literal["stdio","sse"],
+            # so a new value can't come through settings without also patching
+            # config.py. Instead read MCP_TRANSPORT directly here (env is the
+            # deployment source of truth) and fall back to the validated
+            # settings value. Accepts the "streamable-http" transport alongside
+            # the upstream "stdio"/"sse" — all three coexist; MCP_TRANSPORT
+            # picks one. Existing /sse clients are unaffected when unset.
+            transport = os.getenv("MCP_TRANSPORT", self.settings.mcp_transport)
+            if transport in ("all", "both", "sse+streamable-http"):
+                self.logger.info(
+                    "Server ready - SSE (/sse) + Streamable-HTTP (/mcp) on "
+                    "http://%s:%s", self.settings.mcp_host, self.settings.mcp_port,
+                )
+                await self.run_streamable_http(include_sse=True)
+            elif transport in ("streamable-http", "streamable_http", "http"):
+                self.logger.info(
+                    "Server ready - Streamable-HTTP on http://%s:%s/mcp",
+                    self.settings.mcp_host, self.settings.mcp_port,
+                )
+                await self.run_streamable_http()
+            elif transport == "stdio":
+            # --- END PATCH ------------------------------------------------------
                 self.logger.info(f"Server ready - listening on stdio")
                 async with stdio_server() as (read_stream, write_stream):
                     await self.server.run(
@@ -1011,7 +1032,7 @@ class EWSMCPServer:
                         write_stream,
                         self.server.create_initialization_options()
                     )
-            elif self.settings.mcp_transport == "sse":
+            elif transport == "sse":
                 self.logger.info(f"Server ready - listening on http://{self.settings.mcp_host}:{self.settings.mcp_port}")
                 if not self.settings.mcp_api_key:
                     self.logger.warning(
@@ -1507,6 +1528,237 @@ class EWSMCPServer:
             await serve_task
 
         await _serve_with_tcp_keepalive()
+
+    # --- PATCH: Streamable-HTTP transport (optionally alongside SSE) -----------
+    # New MCP transport (spec 2025-03-26): a single /mcp endpoint that serves
+    # POST (request -> JSON or SSE stream), GET (server->client stream) and
+    # DELETE (end session), with sessions carried in the Mcp-Session-Id header.
+    # Runs the low-level Server through the SDK's StreamableHTTPSessionManager.
+    # run_sse() is left untouched (its /sse clients carry no risk); when
+    # include_sse=True this method *also* serves the SSE endpoints on the same
+    # port, so both transports run in one process concurrently — legacy /sse
+    # clients and /mcp clients (e.g. Hermes/Paperclip) at once. Both drive the
+    # same low-level Server (already safe under many concurrent SSE clients:
+    # each connection gets its own streams; the handler dicts are read-only).
+    # /health, the Bearer/X-API-Key/?api_key= auth gate, and the REST
+    # (/openapi.json, /api/tools/*) surface behave exactly as under SSE.
+    async def run_streamable_http(self, include_sse: bool = False):
+        """Run Streamable-HTTP transport; also serve SSE when include_sse."""
+        import contextlib
+        import uvicorn
+        from mcp.server.streamable_http_manager import StreamableHTTPSessionManager
+
+        mode = "streamable-http+sse" if include_sse else "streamable-http"
+
+        # Non-loopback bind without an API key would expose an unauthenticated
+        # MCP endpoint. Upstream config.py enforces this only for transport
+        # =="sse"/"streamable-http", so replicate the guard here defensively.
+        loopback = {"127.0.0.1", "::1", "localhost", "0.0.0.0"}
+        host = self.settings.mcp_host
+        if not self.settings.mcp_api_key and host not in loopback:
+            raise RuntimeError(
+                f"{mode} bound to a non-loopback address "
+                f"({host}) requires MCP_API_KEY. Refusing to start."
+            )
+        if not self.settings.mcp_api_key:
+            self.logger.warning(
+                "%s is running without MCP_API_KEY. Only /health is public; "
+                "all other endpoints accept unauthenticated requests. Bind to "
+                "127.0.0.1 or set MCP_API_KEY before exposing the port.", mode,
+            )
+
+        # json_response=True: POST replies are plain application/json (this is a
+        # tools-only server; no mid-call progress streaming needed).
+        # stateless=False: keep per-client Mcp-Session-Id sessions so many
+        # concurrent agents stay isolated and server->client notifications work.
+        # security_settings=None: the SDK then disables DNS-rebinding Host/Origin
+        # checks (backward-compat default) — matches SSE, no 400s on localhost.
+        session_manager = StreamableHTTPSessionManager(
+            app=self.server,
+            event_store=None,
+            json_response=True,
+            stateless=False,
+            security_settings=None,
+        )
+
+        api_key = self.settings.mcp_api_key
+
+        # SSE transport (only wired when include_sse). Mirrors run_sse()'s
+        # per-connection handling so legacy /sse + /messages keep working on the
+        # same port. run_sse() itself is left untouched.
+        sse = None
+        if include_sse:
+            sse = SseServerTransport("/messages")
+            keepalive_enabled = bool(
+                getattr(self.settings, "sse_keepalive_enabled", True)
+            )
+            keepalive_interval = int(
+                getattr(self.settings, "sse_keepalive_interval_seconds", 15)
+            )
+
+            async def handle_sse(scope, receive, send):
+                wrapped_send, headers_sent, send_lock = _wrap_send_with_sse_headers(send)
+                _sse_active_inc()
+                try:
+                    await self._run_sse_connection(
+                        sse, scope, receive, wrapped_send,
+                        headers_sent, send_lock,
+                        keepalive_enabled=keepalive_enabled,
+                        keepalive_interval=keepalive_interval,
+                    )
+                except BaseExceptionGroup as eg:
+                    non_peer = [e for e in eg.exceptions if not _peer_gone(e)]
+                    if non_peer:
+                        self.logger.warning(
+                            "SSE connection ended with error(s): %s",
+                            "; ".join(f"{type(e).__name__}: {e}" for e in non_peer),
+                        )
+                except Exception as exc:
+                    if not _peer_gone(exc):
+                        self.logger.warning(
+                            "SSE connection ended: %s: %s", type(exc).__name__, exc,
+                        )
+                finally:
+                    _sse_active_dec()
+
+            async def handle_messages(scope, receive, send):
+                try:
+                    await sse.handle_post_message(scope, receive, send)
+                except Exception as e:
+                    self.logger.warning(
+                        f"Message handling failed: {type(e).__name__}: {e}"
+                    )
+
+        async def _send_401(send, reason: str = "Unauthorized") -> None:
+            body = b'{"success":false,"error":"' + reason.encode("utf-8") + b'"}'
+            await send({
+                "type": "http.response.start",
+                "status": 401,
+                "headers": [
+                    [b"content-type", b"application/json"],
+                    [b"content-length", str(len(body)).encode()],
+                    [b"www-authenticate", b'Bearer realm="ews-mcp"'],
+                ],
+            })
+            await send({"type": "http.response.body", "body": body})
+
+        async def _send_json(send, status: int, payload: bytes) -> None:
+            await send({
+                "type": "http.response.start",
+                "status": status,
+                "headers": [
+                    [b"content-type", b"application/json"],
+                    [b"content-length", str(len(payload)).encode()],
+                ],
+            })
+            await send({"type": "http.response.body", "body": payload})
+
+        async def app(scope, receive, send):
+            """ASGI router: /mcp (Streamable-HTTP) + /sse,/messages (when
+            include_sse) + /health + REST."""
+            if scope["type"] == "http":
+                path = scope["path"]
+                method = scope["method"]
+
+                # Health check is always public.
+                if path == "/health" and method == "GET":
+                    health = {
+                        "status": "ok",
+                        "tools": len(self.tools),
+                        "transport": mode,
+                    }
+                    if include_sse:
+                        health["sse_active_connections"] = _sse_active_count()
+                    await _send_json(send, 200, safe_json_dumps(health).encode("utf-8"))
+                    return
+
+                # Everything else requires auth when MCP_API_KEY is set.
+                if not _authorized_request(
+                    scope.get("headers") or [],
+                    api_key,
+                    scope.get("query_string"),
+                ):
+                    await _send_401(send)
+                    return
+
+                # MCP endpoint: the SDK manager handles POST/GET/DELETE and the
+                # Mcp-Session-Id lifecycle.
+                if path == "/mcp":
+                    await session_manager.handle_request(scope, receive, send)
+                    return
+
+                # Legacy SSE endpoints (only when include_sse).
+                if include_sse and path == "/sse" and method == "GET":
+                    await handle_sse(scope, receive, send)
+                    return
+                if include_sse and path == "/messages" and method == "POST":
+                    await handle_messages(scope, receive, send)
+                    return
+
+                # OpenAPI/REST surface (same as the SSE app).
+                if path == "/openapi.json" and method == "GET":
+                    schema = self.openapi_adapter.generate_openapi_schema()
+                    await _send_json(send, 200, safe_json_dumps(schema, indent=2).encode("utf-8"))
+                    return
+
+                if path.startswith("/api/tools/") and method == "POST":
+                    tool_name = path.replace("/api/tools/", "")
+                    body_parts = []
+                    while True:
+                        message = await receive()
+                        if message["type"] == "http.request":
+                            body_parts.append(message.get("body", b""))
+                            if not message.get("more_body", False):
+                                break
+                    body = b"".join(body_parts)
+                    result = await self.openapi_adapter.handle_rest_request(tool_name, body)
+                    status = result.pop("status", 200)
+                    await _send_json(send, status, safe_json_dumps(result).encode("utf-8"))
+                    return
+
+                await send({
+                    "type": "http.response.start",
+                    "status": 404,
+                    "headers": [[b"content-type", b"text/plain"]],
+                })
+                await send({"type": "http.response.body", "body": b"Not Found"})
+
+            elif scope["type"] == "lifespan":
+                # The session manager must stay entered for the server's whole
+                # lifetime (it owns the per-session task group). Enter it on
+                # startup, exit on shutdown.
+                async with contextlib.AsyncExitStack() as stack:
+                    while True:
+                        message = await receive()
+                        if message["type"] == "lifespan.startup":
+                            try:
+                                await stack.enter_async_context(session_manager.run())
+                                await send({"type": "lifespan.startup.complete"})
+                            except Exception as exc:  # noqa: BLE001
+                                await send({
+                                    "type": "lifespan.startup.failed",
+                                    "message": str(exc),
+                                })
+                                return
+                        elif message["type"] == "lifespan.shutdown":
+                            await send({"type": "lifespan.shutdown.complete"})
+                            return
+
+        http_keep_alive = int(
+            getattr(self.settings, "http_keep_alive_timeout_seconds", 300)
+        )
+        config = uvicorn.Config(
+            app,
+            host=self.settings.mcp_host,
+            port=self.settings.mcp_port,
+            log_level=self.settings.log_level.lower(),
+            http="h11",
+            timeout_keep_alive=http_keep_alive,
+            timeout_graceful_shutdown=30,
+        )
+        server = uvicorn.Server(config)
+        await server.serve()
+    # --- END PATCH -------------------------------------------------------------
 
 
 def main():
