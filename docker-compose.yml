@@ -67,6 +67,11 @@ services:
       # subfolders and top-level custom folders under app-only OAuth (upstream walks
       # account.root -> non-IPM). See patches/folder_resolve_patch.py.
       - ./patches/folder_resolve_patch.py:/app/src/folder_resolve_patch.py:ro
+      # Patch: upstream read_emails parses format/include_body/trim_quoted but
+      # never uses them — every item always got a 200-char preview only, no
+      # body field at all. Wires them into the per-item shape the same way
+      # GetEmailDetailsTool already does. See patches/email_tools.py.
+      - ./patches/email_tools.py:/app/src/tools/email_tools.py:ro
     healthcheck:
       test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/health', timeout=3)"]
       interval: 30s
