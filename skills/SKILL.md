@@ -50,7 +50,7 @@ side, base64-encode it, and pass the string — see the attachment workflow belo
 **Email — read & search**
 - `read_emails` — list a folder (default inbox); supports `unread_only`, `format`, `trim_quoted`.
 - `search_emails` — `mode`: `quick` | `advanced` (multi-folder, sort, categories) | `full_text` (subject/body/attachments).
-- `search_by_conversation` — every message in a thread. **Disabled by default** in this deployment (it enumerates mail folders, which app-only OAuth is refused). Use `search_emails` / `read_emails` instead.
+- `search_by_conversation` — every message in a thread (by `message_id` or `conversation_id`), across all mail folders. Use it to archive or move a whole thread: collect its `message_id`s, then pass them to `archive_email` / `move_email`.
 - `semantic_search_emails` — natural-language similarity search. **Disabled in this deployment** (AI is off); only registered when the server runs with AI enabled.
 - `get_email_details` — full single message by id.
 - `get_emails_bulk` — many messages by id in one round-trip (cheap).
@@ -60,8 +60,10 @@ side, base64-encode it, and pass the string — see the attachment workflow belo
 - `send_email` — send now (supports `dry_run`).
 - `reply_email` / `forward_email` — thread-preserving reply / forward.
 - `create_draft` / `create_reply_draft` / `create_forward_draft` — leave a draft for human review (no send).
-- `update_email` — read flag, follow-up flag, categories, importance.
-- `move_email` / `copy_email`. (`delete_email` is **disabled by default** in this deployment via `DISABLED_TOOLS` — safety policy; move to the Deleted Items folder instead.)
+- `update_email` — read flag, follow-up flag, importance, and categories via `add_categories` / `remove_categories` (merged into each email's existing categories, never replaced). `add_categories` accepts only names from `list_categories`.
+- `list_categories` — the mailbox's Outlook master categories (name + colour).
+- `move_email` / `copy_email`. Destination by name/path (`Inbox/Projects`) or by `destination_folder_id` from `list_folders` / `find_folder`. (`delete_email` is **disabled by default** in this deployment via `DISABLED_TOOLS` — safety policy; move to the Deleted Items folder instead.)
+- **Batches:** `move_email`, `archive_email` and `update_email` take `message_ids` (a list, 1–10 per call; one email = one-element list) and report per email: `succeeded` / `failed`, with `success=false` if any email failed. Retry only the `failed` ones.
 
 **Calendar**
 - `get_calendar` — events for a range (default 7 days ahead, max 90). Each event includes `is_online_meeting` + `join_url` (the Teams call link, or `null`).
@@ -86,9 +88,10 @@ side, base64-encode it, and pass the string — see the attachment workflow belo
 - `delete_attachment`, `attach_email_to_draft` (embed one email inside a draft).
 
 **Folders**
-- `list_folders` — list the mailbox folder tree. Works.
-- `find_folder` (exact/prefix/contains/fuzzy) and `manage_folder` (create/delete/rename/move) are **disabled by default** in this deployment: both traverse non-IPM folders, which app-only OAuth is refused ("Not allowed to access Non IPM folder"). Use `list_folders` to locate folders.
-- `archive_email` — archive a message out of the Inbox into the mailbox's **standard Archive folder** (the one Outlook's one-click Archive uses; resolved by its EWS distinguished id, so it's correct on any mailbox language — e.g. `Архив`). This is the correct way to archive here — **do not** fall back to marking-read + a category and leaving the message in the Inbox. Read it back with `read_emails folder=Archive` (subfolder/custom-folder reads work in this deployment via a folder-resolver patch).
+- `list_folders` — the mailbox folder tree (default from the top of the mailbox, `depth` 2; each folder has `id`, `name`, `children`).
+- `find_folder` — find a folder by name (exact/prefix/contains/fuzzy) and get its full `path` and `id`. Use it to move into a nested folder: a bare name only resolves at the top level or directly under Inbox, deeper folders need the path.
+- `manage_folder` (create/delete/rename/move folders) is **disabled by default** in this deployment: under app-only OAuth each action succeeds and then reports an error, and its "soft" delete is permanent.
+- `archive_email` — archive messages out of the Inbox into the mailbox's **standard Archive folder** (the one Outlook's one-click Archive uses; resolved by its EWS distinguished id, so it's correct on any mailbox language — e.g. `Архив`). This is the correct way to archive here — **do not** fall back to marking-read + a category and leaving the message in the Inbox. Read it back with `read_emails folder=Archive`.
 
 **Out-of-office**
 - `oof_settings` — get/set Exchange auto-reply (Enabled/Scheduled/Disabled).
@@ -183,6 +186,8 @@ mcp_outlook_approve(approval_id=id); mcp_outlook_execute_approved_action(approva
 - **Downloading web content to attach** — the MCP server cannot see agent-local file paths. Workflow: fetch content via `terminal` (curl) or `browser_console` → write as compact text locally → read + base64-encode in `execute_code` → pass `file_content` to `add_attachment`. Keep attachments under ~3KB base64 (~2KB raw text).
 - `approve` does **not** execute — you must call `execute_approved_action` afterward (two-step by design).
 - `delete_email` / `delete_contact` are **disabled by default** (`DISABLED_TOOLS`) and return 404 — to remove a message, `move_email` it to Deleted Items.
+- **Moving changes the id.** After `move_email` / `archive_email` the old `message_id` is dead; use `new_message_id` from `succeeded` for any follow-up call.
+- Max **10** ids per `move_email` / `archive_email` / `update_email` call; split bigger selections. Select with `search_emails` first so the human can see what will be touched.
 - `configure_oof_policy` only *stores* a policy; it does not turn OOF on — pair with `oof_settings(action='set')`.
 - Reserved memory namespaces (`approval`, `rule`, `oof.policy`) are refused by `memory_set`/`memory_delete` — use the dedicated tools.
 - Don't fabricate IDs or folder paths; resolve them first with a `search_emails` / `read_emails` / `list_folders` call.

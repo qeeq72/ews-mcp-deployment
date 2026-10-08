@@ -197,7 +197,7 @@ These live in **`.env`** (per-deployment values and secrets).
 | `EWS_SERVER_URL` | `https://outlook.office365.com/EWS/Exchange.asmx` | The EWS endpoint. Fixed and well-known for Office 365; change only for on-prem/other clouds. |
 | `MCP_TRANSPORT` | `all` | Which MCP transport(s) to serve. `all` (default) = SSE (`/sse`+`/messages`) **and** Streamable-HTTP (`/mcp`) on the one port at once; `sse` / `streamable-http` / `stdio` run a single one. **Set in [docker-compose.yml](docker-compose.yml)** (its `environment:` overrides `.env`), not in `.env`. |
 | `TIMEZONE` | `UTC` | **Fallback only**, applied to *naive* datetimes (no offset). Returned times carry `+00:00`. The user roams across time zones, so clients should always send offset-aware ISO 8601 (e.g. `2026-06-10T09:00:00+05:00`) and convert UTC back to the user's local zone on display. `UTC` keeps any accidental naive value unambiguous. Must be an **IANA name** (`UTC`, `Europe/Moscow`), never an offset like `UTC+03:00`. |
-| `DISABLED_TOOLS` | `delete_email,delete_contact,find_folder,manage_folder,search_by_conversation` | **Per-tool blocklist** — comma-separated tool names dropped at startup. This is the *only* per-tool knob; the `ENABLE_*` flags below are group-level. Enforced server-side by [patches/main.py](patches/main.py): listed tools are removed before any client sees them in `tools/list`, so it applies to every client at once. The default blocks two things: (1) the two highest-risk deletes (`delete_email`, `delete_contact`); (2) three tools that **can't work under app-only OAuth** — `find_folder`, `manage_folder`, and `search_by_conversation` all traverse non-IPM folders, which app-only is refused ("Not allowed to access Non IPM folder"), so they only ever error (`list_folders` works and stays enabled). On delegate/broader access, drop those three. Add `delete_appointment` / `delete_task` / `delete_attachment` to block more, or leave empty to disable nothing. |
+| `DISABLED_TOOLS` | `delete_email,delete_contact,manage_folder` | **Per-tool blocklist** — comma-separated tool names dropped at startup. This is the *only* per-tool knob; the `ENABLE_*` flags below are group-level. Enforced server-side by [patches/main.py](patches/main.py): listed tools are removed before any client sees them in `tools/list`, so it applies to every client at once. The default blocks (1) the two highest-risk deletes (`delete_email`, `delete_contact`) and (2) `manage_folder`: under app-only OAuth each action succeeds on the server and then reports an error (exchangelib's post-save folder-cache update walks non-IPM folders), and its "soft" delete is really a permanent hard delete. `find_folder` and `search_by_conversation` were blocked too until [patches/folder_resolve_patch.py](patches/folder_resolve_patch.py) fixed folder enumeration — remove them from an older `.env`. Add `delete_appointment` / `delete_task` / `delete_attachment` to block more, or leave empty to disable nothing. |
 
 ### Optional — tuning and feature toggles
 
@@ -230,7 +230,7 @@ bind-mounted read-only over `/app/src/` in compose:
   `Settings.__init__` before `main.py` runs), and extends the
   non-loopback-requires-`MCP_API_KEY` guard (previously `sse`-only) to those
   transports.
-- [patches/main.py](patches/main.py) — a copy of the upstream file with six
+- [patches/main.py](patches/main.py) — a copy of the upstream file with seven
   inserted blocks (each marked `--- PATCH … --- END PATCH ---`):
   - a **per-tool blocklist** via the `DISABLED_TOOLS` env var (see below);
     upstream only toggles tools by group (`ENABLE_*`), this drops individual
@@ -240,9 +240,10 @@ bind-mounted read-only over `/app/src/` in compose:
     the join-link-aware version. The implementations live in the modules below.
   - registration of the **email archiving tool** — imports + registers
     `archive_email` (implementation in the module below).
-  - the **folder-resolver monkey-patch** — imports `folder_resolve_patch` and
-    calls `apply()`, swapping the upstream folder resolver for an
-    app-only-safe one (implementation in the module below).
+  - registration of the **master-categories tool** — imports + registers
+    `list_categories` (implementation in `categories.py` below).
+  - the **folder-access monkey-patches** — imports `folder_resolve_patch` and
+    calls `apply()` (implementation in the module below).
   - **transport selection** — reads `MCP_TRANSPORT` and routes
     `streamable-http` / `all` to the new method below, leaving the upstream
     `stdio` / `sse` branches intact.
@@ -268,47 +269,82 @@ bind-mounted read-only over `/app/src/` in compose:
   anyone); the EWS `item_id` is preserved so `update`/`delete_appointment` still
   work. Stdlib + exchangelib only.
 - [patches/archive_email.py](patches/archive_email.py) — a **new module** (not an
-  upstream file) implementing `archive_email`, which moves a message to the
-  mailbox's **standard one-click Archive** folder — the exact folder Outlook's
-  Archive button uses. Upstream has no archive tool, and `move_email`/
-  `manage_folder` can't reach it under app-only OAuth: they *enumerate* folders
-  via `Folder.children` / `account.root`, which builds exchangelib's root map and
-  hits non-IPM system folders ("Not allowed to access Non IPM folder."). The
-  Archive folder has the EWS **distinguished id `archive`** (locale-proof — its
-  display name here is `Архив`, and matching by the English name would create a
-  duplicate), so the tool fetches it with a direct `GetFolder` and moves the
-  message there — no enumeration, no `CreateFolder`, no Graph. Stdlib +
-  exchangelib only.
+  upstream file) implementing `archive_email`, which moves messages (up to 10 per
+  call, `message_ids`) to the mailbox's **standard one-click Archive** folder —
+  the exact folder Outlook's Archive button uses. The Archive folder has the EWS
+  **distinguished id `archive`** (locale-proof — its display name here is
+  `Архив`, and matching by the English name would create a duplicate), so the
+  tool fetches it with a direct `GetFolder` and moves the messages there in one
+  `MoveItem` — no enumeration, no `CreateFolder`, no Graph. Stdlib + exchangelib
+  only.
 - [patches/folder_resolve_patch.py](patches/folder_resolve_patch.py) — a **new
-  module** (not an upstream file) that **monkey-patches** the shared
-  `resolve_folder_for_account` helper. Upstream resolves a folder name/path by
-  walking `.children` / `account.root`, which builds the root map and hits the
-  same non-IPM wall — so `read_emails`/`move_email`/`search_emails` failed on
-  subfolders and custom folders (e.g. reading back the Archive). The replacement
-  reaches folders via direct `GetFolder` (standard folders + `msg_folder_root`)
-  and the `FindFolder` service; it also maps `archive`/`Архив` to the standard
-  one-click Archive by its distinguished id. `apply()` rebinds it in the three
-  modules that reference it. Also lifts the old limit — top-level custom folders
-  now resolve. Stdlib + exchangelib only.
+  module** (not an upstream file) of **monkey-patches** for the root cause of
+  most app-only failures: exchangelib answers `folder.children` from a deep
+  traversal of the mailbox's system root, which hits non-IPM folders ("Not
+  allowed to access Non IPM folder.") and isn't cached, so it fails on every
+  call. Upstream mostly swallowed that: `list_folders` returned no subfolders,
+  `search_by_conversation` returned nothing, `move_email destination_folder_id`
+  failed for every folder. `apply()` replaces `.children` with a shallow
+  `FindFolder` on the folder itself, `find_folder_by_id` with one direct
+  `GetFolder`, the standard `"root"` folder with `msg_folder_root`, the folder
+  resolver with a map-free one (also maps `archive`/`Архив` to the one-click
+  Archive), and `find_message_for_account` with one folder-agnostic `GetItem`.
+  It rebinds each name in every module of the app that imported it. Stdlib +
+  exchangelib only.
+- [patches/categories.py](patches/categories.py) — a **new module** (not an
+  upstream file) implementing `list_categories`: reads the mailbox's Outlook
+  master category list (the `CategoryList` user configuration in the Calendar
+  folder, one `GetUserConfiguration` call). `update_email`'s `add_categories`
+  is validated against it (case-insensitive, normalised to the master
+  spelling); if the list can't be read, names pass unvalidated with a
+  `warning`. Stdlib + exchangelib only.
+- [patches/email_tools.py](patches/email_tools.py) — the full upstream
+  `tools/email_tools.py` with inserted `PATCH` blocks: `read_emails` honours
+  `format` / `include_body` / `trim_quoted` (upstream parsed and ignored them);
+  `move_email` and `update_email` take `message_ids` (1–10, one batch request,
+  per-email `succeeded` / `failed`, `success=false` if any failed; moved emails
+  get `new_message_id`); `update_email` replaces the wholesale `categories` with
+  `add_categories` / `remove_categories` and saves only the changed fields.
 
 **After bumping the image tag**, re-extract the upstream originals
 (`docker run --rm --entrypoint sh <image> -c "cat /app/src/auth.py"`) and
 re-apply the `auth.py` / `ews_client.py` / `config.py` fixes if upstream changed
 those files (for `config.py`, if upstream already accepts `streamable-http` you
 can drop that patch; also confirm `StreamableHTTPSessionManager` still exists in
-the image's `mcp` SDK). `main.py` is the full upstream file with the six inserted
-blocks — re-extract it and re-insert those blocks so you don't pin a stale
-`main.py`. `online_meeting.py`
+the image's `mcp` SDK). `main.py` is the full upstream file with the seven inserted
+blocks, and `email_tools.py` the full upstream `tools/email_tools.py` with its
+`PATCH` blocks — re-extract both and re-insert the blocks so you don't pin stale
+copies. `online_meeting.py`
 is self-contained (depends only on the image's `BaseTool` / `exceptions` /
 `utils`); `calendar_links.py` subclasses the upstream `GetCalendarTool` and
 mirrors its EWS query, so after a bump confirm those interfaces still exist and
 that the upstream `get_calendar` query hasn't gained fields you want to keep.
 `archive_email.py` fetches the `archive` distinguished folder via a
-`WellknownFolder` subclass + `get_distinguished`; `folder_resolve_patch.py` uses
-`FolderCollection.find_folders` on `account.msg_folder_root` plus that same
-lookup. After a bump confirm those exchangelib interfaces still exist, EWS still
-honours the `archive` distinguished id, and `resolve_folder_for_account` still
-lives in `email_tools.py`.
+`WellknownFolder` subclass + `get_distinguished`; `folder_resolve_patch.py`
+replaces exchangelib's `BaseFolder.children` property and uses
+`FolderCollection.find_folders` / `.resolve`; `categories.py` uses
+`Folder.get_user_configuration`; the batch tools use `Account.bulk_move` /
+`Account.fetch`. After a bump confirm those exchangelib interfaces still exist,
+EWS still honours the `archive` distinguished id, and the upstream helpers
+`folder_resolve_patch.py` replaces (`find_folder_by_id`,
+`get_standard_folder_map` in `folder_tools.py`; `resolve_folder_for_account` in
+`email_tools.py`; `find_message_for_account` in `utils.py`) still exist with the
+same signatures. Then run the [smoke test](#smoke-test).
+
+### Smoke test
+
+[scripts/smoke.py](scripts/smoke.py) (stdlib only) checks a running deployment
+through the REST surface. Read-only by default; `--mutate` sends one test email
+to yourself, moves it (by path and by folder id), adds and removes a category,
+drafts a reply, archives it, then moves it and the draft to Deleted Items. It
+needs a test folder `Inbox/MCP-Smoke/Nested` created by hand in Outlook
+(override with `SMOKE_FOLDER`). The key comes from your shell, never printed:
+
+```bash
+set -a; source .env; set +a
+python3 scripts/smoke.py            # read-only
+python3 scripts/smoke.py --mutate   # also changes the mailbox (one test email)
+```
 
 ---
 
@@ -367,4 +403,5 @@ permission / access policy. Once granted, the same call returns `join_url`.
 The image is pinned to a `sha-<commit>` tag (upstream publishes no semver tags).
 To upgrade: pick a newer `sha-<commit>` tag, update the `image:` line in
 [docker-compose.yml](docker-compose.yml), re-verify the patches still apply
-(see above), then `docker compose pull && docker compose up -d`.
+(see above), then `docker compose pull && docker compose up -d` and run the
+[smoke test](#smoke-test).
