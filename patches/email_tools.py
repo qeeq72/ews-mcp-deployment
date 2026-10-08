@@ -2568,8 +2568,10 @@ class MoveEmailTool(BaseTool):
 # --- END PATCH ---
 
 
-# --- PATCH: batch message ops — UpdateEmailTool takes message_ids and saves
-# only the changed fields (upstream's bare save() rewrote every field) ---------
+# --- PATCH: batch message ops + categories — UpdateEmailTool takes message_ids,
+# adds/removes categories instead of replacing the whole list (add_categories is
+# validated against the master list, see categories.py), and saves only the
+# changed fields (upstream's bare save() rewrote every field) -----------------
 class UpdateEmailTool(BaseTool):
     """Tool for updating email properties."""
 
@@ -2578,7 +2580,9 @@ class UpdateEmailTool(BaseTool):
             "name": "update_email",
             "description": (
                 f"Update properties of up to {MAX_BATCH_IDS} emails in one call (read "
-                "status, flags, categories, importance). Returns per-email status."
+                "status, flags, categories, importance). Categories are added/removed, "
+                "never replaced wholesale; see list_categories for valid names. "
+                "Returns per-email status."
             ),
             "inputSchema": {
                 "type": "object",
@@ -2588,10 +2592,21 @@ class UpdateEmailTool(BaseTool):
                         "type": "boolean",
                         "description": "Mark as read (true) or unread (false)"
                     },
-                    "categories": {
+                    "add_categories": {
                         "type": "array",
                         "items": {"type": "string"},
-                        "description": "Email categories (labels)"
+                        "description": (
+                            "Categories to add (kept alongside existing ones). Must be "
+                            "names from list_categories (case-insensitive)."
+                        )
+                    },
+                    "remove_categories": {
+                        "type": "array",
+                        "items": {"type": "string"},
+                        "description": (
+                            "Categories to remove (case-insensitive). Any name, so stray "
+                            "categories not in the master list can be cleaned up."
+                        )
                     },
                     "flag_status": {
                         "type": "string",
@@ -2627,24 +2642,32 @@ class UpdateEmailTool(BaseTool):
         changes = {}
         if "is_read" in kwargs:
             changes["is_read"] = kwargs["is_read"]
-        if "categories" in kwargs:
-            changes["categories"] = kwargs["categories"] or None
         if "flag_status" in kwargs:
             changes["flag_status_value"] = FLAG_STATUS_MAP[kwargs["flag_status"]]
         if "importance" in kwargs:
             changes["importance"] = kwargs["importance"]
-        if not changes:
+        add = kwargs.get("add_categories") or []
+        drop = {c.strip().lower() for c in kwargs.get("remove_categories") or []}
+        if not changes and not add and not drop:
             raise ToolExecutionError(
-                "Nothing to update: pass is_read, categories, flag_status or importance"
+                "Nothing to update: pass is_read, add_categories, remove_categories, "
+                "flag_status or importance"
             )
         updates = {
-            k: kwargs[k] for k in ("is_read", "categories", "flag_status", "importance") if k in kwargs
+            k: kwargs[k]
+            for k in ("is_read", "add_categories", "remove_categories", "flag_status", "importance")
+            if k in kwargs
         }
 
         try:
             # Get account (primary or impersonated)
             account = self.get_account(target_mailbox)
             mailbox = self.get_mailbox_info(target_mailbox)
+
+            warning = None
+            if add:
+                from ..categories import canonical_categories
+                add, warning = canonical_categories(account, add)
 
             # One GetItem for the whole batch; per-id errors come back as exceptions.
             items = list(account.fetch(ids=[(i, None) for i in ids]))
@@ -2657,17 +2680,33 @@ class UpdateEmailTool(BaseTool):
                     })
                     continue
                 try:
-                    for field_name, value in changes.items():
+                    fields = dict(changes)
+                    if add or drop:
+                        # Merge into this email's own categories; removal wins.
+                        cats = list(message.categories or [])
+                        have = {c.lower() for c in cats}
+                        for c in add:
+                            if c.lower() not in have:
+                                cats.append(c)
+                                have.add(c.lower())
+                        fields["categories"] = [c for c in cats if c.lower() not in drop] or None
+                    for field_name, value in fields.items():
                         setattr(message, field_name, value)
-                    message.save(update_fields=list(changes))
-                    succeeded.append({"message_id": message_id})
+                    message.save(update_fields=list(fields))
+                    entry = {"message_id": message_id}
+                    if "categories" in fields:
+                        entry["categories"] = fields["categories"] or []
+                    succeeded.append(entry)
                 except Exception as e:
                     failed.append({"message_id": message_id, "error": error_text(e)})
 
             self.logger.info(
                 f"Updated {len(succeeded)}/{len(ids)} email(s) in mailbox {mailbox}: {updates}"
             )
-            return batch_response("Updated", succeeded, failed, updates=updates, mailbox=mailbox)
+            extra = {"warning": warning} if warning else {}
+            return batch_response(
+                "Updated", succeeded, failed, updates=updates, mailbox=mailbox, **extra
+            )
 
         except ToolExecutionError:
             raise

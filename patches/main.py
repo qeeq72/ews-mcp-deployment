@@ -889,6 +889,17 @@ class EWSMCPServer:
             self.tools[_arch_tool.get_schema()["name"]] = _arch_tool
         # --- END PATCH ---------------------------------------------------------
 
+        # --- PATCH: Outlook master categories ----------------------------------
+        # Upstream never reads the master category list. list_categories exposes
+        # it (CategoryList user configuration, see categories.py); update_email's
+        # add_categories is validated against it. New tool; the DISABLED_TOOLS
+        # blocklist below can still drop it by name.
+        if self.settings.enable_email:
+            from .categories import ListCategoriesTool
+            _cat_tool = ListCategoriesTool(self.ews_client)
+            self.tools[_cat_tool.get_schema()["name"]] = _cat_tool
+        # --- END PATCH ---------------------------------------------------------
+
         # --- PATCH: app-only-safe folder access (monkey-patches) ---------------
         # exchangelib's folder.children builds Root._folders_map (deep root
         # traversal -> non-IPM error under app-only OAuth), so list_folders saw no
