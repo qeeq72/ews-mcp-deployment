@@ -274,9 +274,8 @@ bind-mounted read-only over `/app/src/` in compose:
   the exact folder Outlook's Archive button uses. The Archive folder has the EWS
   **distinguished id `archive`** (locale-proof — its display name here is
   `Архив`, and matching by the English name would create a duplicate), so the
-  tool fetches it with a direct `GetFolder` and moves the messages there in one
-  `MoveItem` — no enumeration, no `CreateFolder`, no Graph. Stdlib + exchangelib
-  only.
+  tool fetches it with a direct `GetFolder` and moves the messages there — no
+  enumeration, no `CreateFolder`, no Graph. Stdlib + exchangelib only.
 - [patches/folder_resolve_patch.py](patches/folder_resolve_patch.py) — a **new
   module** (not an upstream file) of **monkey-patches** for the root cause of
   most app-only failures: exchangelib answers `folder.children` from a deep
@@ -301,9 +300,9 @@ bind-mounted read-only over `/app/src/` in compose:
 - [patches/email_tools.py](patches/email_tools.py) — the full upstream
   `tools/email_tools.py` with inserted `PATCH` blocks: `read_emails` honours
   `format` / `include_body` / `trim_quoted` (upstream parsed and ignored them);
-  `move_email` and `update_email` take `message_ids` (1–10, one batch request,
-  per-email `succeeded` / `failed`, `success=false` if any failed; moved emails
-  get `new_message_id`); `update_email` replaces the wholesale `categories` with
+  `move_email` and `update_email` take `message_ids` (1–10, per-email
+  `succeeded` / `failed`, `success=false` if any failed; moved emails get
+  `new_message_id`); `update_email` replaces the wholesale `categories` with
   `add_categories` / `remove_categories` and saves only the changed fields.
 
 **After bumping the image tag**, re-extract the upstream originals
@@ -336,7 +335,8 @@ same signatures. Then run the [smoke test](#smoke-test).
 [scripts/smoke.py](scripts/smoke.py) (stdlib only) checks a running deployment
 through the REST surface. Read-only by default; `--mutate` sends one test email
 to yourself, moves it (by path and by folder id), adds and removes a category,
-drafts a reply, archives it, then moves it and the draft to Deleted Items. It
+drafts a reply, archives it, then moves it, its Sent Items copy and the draft to
+Deleted Items. It
 needs a test folder `Inbox/MCP-Smoke/Nested` created by hand in Outlook
 (override with `SMOKE_FOLDER`). The key comes from your shell, never printed:
 

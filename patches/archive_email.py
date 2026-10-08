@@ -22,8 +22,8 @@ class, so we declare a tiny ``WellknownFolder`` subclass with
 a DIRECT ``GetFolder(DistinguishedFolderId='archive')`` that never builds the
 root map (verified: resolves to the mailbox's real Archive, e.g. "Архив").
 Exchange Online auto-provisions this folder on demand, so no CreateFolder is
-needed. Messages are moved in one MoveItem request via the batch helpers of the
-patched ``tools/email_tools.py`` (``message_ids``, max 10, per-item status).
+needed. Messages are moved via the batch helpers of the patched
+``tools/email_tools.py`` (``message_ids``, max 10, per-item status).
 
 exchangelib + stdlib only — no new dependencies.
 """

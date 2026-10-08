@@ -2424,8 +2424,8 @@ class DeleteEmailTool(BaseTool):
 # --- PATCH: batch message ops (message_ids, max 10, per-item status) ---------
 # move_email / update_email / archive_email take a list of ids instead of one
 # message_id. The cap bounds the damage of an over-broad selection (the agent
-# selects with search_emails first). A batch is one MoveItem / GetItem request.
-# Every id gets its own status; ``success`` is False if any id failed.
+# selects with search_emails first). Every id gets its own status; ``success``
+# is False if any id failed.
 from itertools import zip_longest
 
 MAX_BATCH_IDS = 10
@@ -2472,18 +2472,25 @@ def batch_response(verb, succeeded, failed, **extra):
 
 
 def bulk_move_messages(account, ids, folder):
-    """Move ``ids`` to ``folder`` in one MoveItem request -> (succeeded, failed).
+    """Move ``ids`` to ``folder`` -> (succeeded, failed).
 
-    EWS gives a moved item a NEW id; it is returned as ``new_message_id``.
+    One MoveItem per id: in a single multi-id MoveItem, exchangelib RAISES on
+    some per-item errors (e.g. ErrorMoveCopyFailed, ErrorAccessDenied) after EWS
+    already moved the others, losing every per-id status. At <= 10 ids the extra
+    requests are cheap. EWS gives a moved item a NEW id: ``new_message_id``.
     """
-    results = account.bulk_move(ids=[(i, None) for i in ids], to_folder=folder)
     succeeded, failed = [], []
-    for message_id, res in zip_longest(ids, results):
-        if isinstance(res, Exception):
-            failed.append({"message_id": message_id, "error": error_text(res)})
-        else:
-            new_id = res[0] if isinstance(res, tuple) else res
-            succeeded.append({"message_id": message_id, "new_message_id": ews_id_to_str(new_id)})
+    for message_id in ids:
+        try:
+            res = account.bulk_move(ids=[(message_id, None)], to_folder=folder)
+            res = res[0] if res else None
+            if isinstance(res, Exception):
+                raise res
+        except Exception as e:
+            failed.append({"message_id": message_id, "error": error_text(e)})
+            continue
+        new_id = res[0] if isinstance(res, tuple) else res
+        succeeded.append({"message_id": message_id, "new_message_id": ews_id_to_str(new_id)})
     return succeeded, failed
 
 
@@ -2669,8 +2676,10 @@ class UpdateEmailTool(BaseTool):
                 from ..categories import canonical_categories
                 add, warning = canonical_categories(account, add)
 
-            # One GetItem for the whole batch; per-id errors come back as exceptions.
-            items = list(account.fetch(ids=[(i, None) for i in ids]))
+            # One GetItem for the whole batch (nothing changed yet if it raises);
+            # per-id errors come back as exceptions. Only categories is read —
+            # save(update_fields) needs just id + changekey for the rest.
+            items = list(account.fetch(ids=[(i, None) for i in ids], only_fields=["categories"]))
             succeeded, failed = [], []
             for message_id, message in zip_longest(ids, items):
                 if message is None or isinstance(message, Exception):

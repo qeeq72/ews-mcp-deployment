@@ -17,7 +17,8 @@ results, ``move_email destination_folder_id`` failed for every folder.
 1. ``BaseFolder.children`` -> one SHALLOW ``FindFolder`` scoped to the folder
    itself (``FolderCollection.find_folders`` — a direct service call, no map).
    Fixes every ``.children`` / ``walk()`` caller at once. One request per
-   folder; leaves (``child_folder_count == 0``) cost no request.
+   folder (cached for a few seconds); leaves (``child_folder_count == 0``) cost
+   no request.
 2. ``find_folder_by_id`` (tools/folder_tools.py) -> one direct ``GetFolder`` by
    id instead of a recursive walk of the whole tree. Fixes ``move_email`` /
    ``copy_email`` ``destination_folder_id`` and every ``parent_folder_id``.
@@ -41,6 +42,7 @@ exchangelib + stdlib only — no new dependencies.
 
 import logging
 import sys
+import time
 
 from exchangelib.folders import BaseFolder, Folder, FolderCollection
 
@@ -65,14 +67,30 @@ _orig_find_folder_by_id = _folder_tools.find_folder_by_id
 _orig_find_message_for_account = _utils.find_message_for_account
 
 
+# ponytail: tiny TTL cache keyed by folder id (EWS folder ids are unique across
+# mailboxes). Upstream touches .children up to 3x per folder in one walk
+# (hasattr, truthiness, loop); a folder created/renamed elsewhere shows up after
+# at most _CHILDREN_TTL seconds.
+_CHILDREN_TTL = 5.0
+_children_cache = {}
+
+
 def _shallow_children(self):
     """``BaseFolder.children`` without ``Root._folders_map``: one shallow FindFolder."""
     if getattr(self, "child_folder_count", None) == 0:
         return FolderCollection(account=self.account, folders=[])
-    found = FolderCollection(account=self.account, folders=[self]).find_folders(depth="Shallow")
-    return FolderCollection(
-        account=self.account, folders=[f for f in found if not isinstance(f, Exception)]
-    )
+    now = time.monotonic()
+    hit = _children_cache.get(self.id) if self.id else None
+    if hit and hit[0] > now:
+        folders = hit[1]
+    else:
+        found = FolderCollection(account=self.account, folders=[self]).find_folders(depth="Shallow")
+        folders = [f for f in found if not isinstance(f, Exception)]
+        if self.id:
+            if len(_children_cache) > 1000:
+                _children_cache.clear()
+            _children_cache[self.id] = (now + _CHILDREN_TTL, folders)
+    return FolderCollection(account=self.account, folders=folders)
 
 
 def find_folder_by_id(parent, target_id):

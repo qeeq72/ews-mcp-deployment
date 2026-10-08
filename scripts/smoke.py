@@ -3,8 +3,8 @@
 
 Read-only by default. --mutate also sends ONE test email to yourself, moves it
 (by path, then by folder id), adds/removes a category, drafts a reply, archives
-it, and finally moves the email and its draft to Deleted Items. Nothing is
-hard-deleted.
+it, and finally moves the email, its Sent Items copy and the draft to Deleted
+Items. Nothing is hard-deleted.
 
 Needs a test folder created by hand in Outlook: Inbox/MCP-Smoke/Nested
 (override with SMOKE_FOLDER; its first segment must be a standard folder).
@@ -62,8 +62,8 @@ def call(tool, **args):
 
 
 def disabled(res):
-    """REST answers 404 for a tool removed by DISABLED_TOOLS."""
-    return res.get("status") == 404
+    """REST's unknown-tool reply (e.g. removed by DISABLED_TOOLS) lists the available tools."""
+    return "available_tools" in res
 
 
 def err(res):
@@ -161,6 +161,8 @@ def mutate(ctx):
             break
     if not check("test email arrived", bool(first), subject):
         return
+    sent = call("read_emails", folder="sent", max_results=20, include_body=False).get("emails") or []
+    sent_copy = next((e["message_id"] for e in sent if e.get("subject") == subject), None)
     mid, draft = first, None
     try:
         res = call("move_email", message_ids=[mid], destination_folder=SMOKE_FOLDER)
@@ -192,7 +194,7 @@ def mutate(ctx):
     finally:
         # Cleanup doubles as the partial-failure check: `first` is the email's
         # original id, gone since the first move -> exactly one per-item failure.
-        live = [i for i in (mid, draft) if i and i != first]
+        live = [i for i in (mid, draft, sent_copy) if i and i != first]
         res = call("move_email", message_ids=live + [first], destination_folder="deleted")
         moved = {s["message_id"] for s in res.get("succeeded") or []}
         check("batch partial failure is per-item",
