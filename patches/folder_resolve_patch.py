@@ -27,6 +27,10 @@ results, ``move_email destination_folder_id`` failed for every folder.
 4. ``resolve_folder_for_account`` -> a resolver that never touches the map,
    anchored on ``msg_folder_root`` (standard name -> Archive alias -> id ->
    path -> bare name).
+5. ``find_message_for_account`` (utils.py) -> one folder-agnostic GetItem.
+   Upstream first listed the subfolders of five standard folders (five failing
+   map builds per lookup) before a GetItem that finds the item in any folder
+   anyway, and returned GetItem's exception objects as if they were the item.
 
 Names imported by-name into upstream modules are rebound in every module of
 this package that still points at the original function; Python resolves
@@ -41,6 +45,7 @@ import sys
 from exchangelib.folders import BaseFolder, Folder, FolderCollection
 
 from .exceptions import ToolExecutionError
+from . import utils as _utils
 from .utils import safe_get
 from .tools import email_tools as _email_tools
 from .tools import folder_tools as _folder_tools
@@ -57,6 +62,7 @@ _ARCHIVE_ALIASES = {"archive", "архив"}
 # keep pointing at the upstream originals.
 _orig_get_standard_folder_map = _folder_tools.get_standard_folder_map
 _orig_find_folder_by_id = _folder_tools.find_folder_by_id
+_orig_find_message_for_account = _utils.find_message_for_account
 
 
 def _shallow_children(self):
@@ -95,6 +101,16 @@ def get_standard_folder_map(account):
     folder_map = _orig_get_standard_folder_map(account)
     folder_map["root"] = account.msg_folder_root
     return folder_map
+
+
+def find_message_for_account(account, message_id):
+    """Drop-in for upstream ``find_message_for_account``: one GetItem by id."""
+    items = list(account.fetch(ids=[(message_id, None)]))
+    item = items[0] if items else None
+    if item is None or isinstance(item, Exception):
+        detail = f" ({type(item).__name__}: {item})" if item is not None else ""
+        raise ToolExecutionError(f"Message not found: {message_id}{detail}")
+    return item
 
 
 def _find_child(account, parent, name):
@@ -213,6 +229,7 @@ def apply():
     BaseFolder.children = property(_shallow_children)
     _rebind(_orig_find_folder_by_id, find_folder_by_id)
     _rebind(_orig_get_standard_folder_map, get_standard_folder_map)
+    _rebind(_orig_find_message_for_account, find_message_for_account)
 
     _email_tools.resolve_folder_for_account = resolve_folder_for_account
     try:
@@ -220,9 +237,5 @@ def apply():
         _rule_tools.resolve_folder_for_account = resolve_folder_for_account
     except Exception:
         pass
-    try:
-        # folder_tools lazily does `from ..utils import resolve_folder_for_account`.
-        from . import utils as _utils
-        _utils.resolve_folder_for_account = resolve_folder_for_account
-    except Exception:
-        pass
+    # folder_tools lazily does `from ..utils import resolve_folder_for_account`.
+    _utils.resolve_folder_for_account = resolve_folder_for_account

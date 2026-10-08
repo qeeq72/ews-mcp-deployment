@@ -22,7 +22,8 @@ class, so we declare a tiny ``WellknownFolder`` subclass with
 a DIRECT ``GetFolder(DistinguishedFolderId='archive')`` that never builds the
 root map (verified: resolves to the mailbox's real Archive, e.g. "Архив").
 Exchange Online auto-provisions this folder on demand, so no CreateFolder is
-needed. The message is then moved with ``item.move(folder)``.
+needed. Messages are moved in one MoveItem request via the batch helpers of the
+patched ``tools/email_tools.py`` (``message_ids``, max 10, per-item status).
 
 exchangelib + stdlib only — no new dependencies.
 """
@@ -32,8 +33,10 @@ from typing import Any, Dict
 from exchangelib.folders import WellknownFolder
 
 from .tools.base import BaseTool
+from .tools.email_tools import (
+    MAX_BATCH_IDS, MESSAGE_IDS_SCHEMA, message_ids_arg, batch_response, bulk_move_messages,
+)
 from .exceptions import ToolExecutionError
-from .utils import find_message_for_account, format_success_response
 
 
 class _OneClickArchive(WellknownFolder):
@@ -58,36 +61,29 @@ class ArchiveEmailTool(BaseTool):
         return {
             "name": "archive_email",
             "description": (
-                "Archive an email by moving it to the mailbox's standard Archive "
-                "folder — the exact folder Outlook's one-click Archive uses "
-                "(resolved by its EWS distinguished id, so it is correct on any "
-                "mailbox language). Works under app-only OAuth, unlike "
-                "move_email / manage_folder. Use this to archive a message out of "
-                "the Inbox."
+                f"Archive up to {MAX_BATCH_IDS} emails in one call by moving them to "
+                "the mailbox's standard Archive folder — the exact folder Outlook's "
+                "one-click Archive uses (resolved by its EWS distinguished id, so it "
+                "is correct on any mailbox language). Returns per-email status. An "
+                "archived email gets a NEW id (new_message_id)."
             ),
             "inputSchema": {
                 "type": "object",
                 "properties": {
-                    "message_id": {
-                        "type": "string",
-                        "description": "Email message ID to archive",
-                    },
+                    "message_ids": MESSAGE_IDS_SCHEMA,
                     "target_mailbox": {
                         "type": "string",
                         "description": "Email address to operate on (requires impersonation/delegate access)",
                     },
                 },
-                "required": ["message_id"],
+                "required": ["message_ids"],
             },
         }
 
     async def execute(self, **kwargs) -> Dict[str, Any]:
-        """Archive an email by moving it to the standard Archive folder."""
-        message_id = kwargs.get("message_id")
+        """Archive emails by moving them to the standard Archive folder."""
+        ids = message_ids_arg(kwargs)
         target_mailbox = kwargs.get("target_mailbox")
-
-        if not message_id:
-            raise ToolExecutionError("message_id is required")
 
         try:
             account = self.get_account(target_mailbox)
@@ -96,18 +92,17 @@ class ArchiveEmailTool(BaseTool):
             folder = get_archive_folder(account)
             archive_name = folder.name
 
-            item = find_message_for_account(account, message_id)
-            item.move(folder)
+            succeeded, failed = bulk_move_messages(account, ids, folder)
 
-            self.logger.info(f"Email {message_id} archived to '{archive_name}' in mailbox: {mailbox}")
-            return format_success_response(
-                f"Email archived to '{archive_name}'",
-                message_id=message_id,
-                archive_folder=archive_name,
-                mailbox=mailbox,
+            self.logger.info(
+                f"Archived {len(succeeded)}/{len(ids)} email(s) to '{archive_name}' in mailbox: {mailbox}"
+            )
+            return batch_response(
+                f"Archived to '{archive_name}':", succeeded, failed,
+                archive_folder=archive_name, mailbox=mailbox,
             )
         except ToolExecutionError:
             raise
         except Exception as e:
-            self.logger.error(f"Failed to archive email: {e}")
-            raise ToolExecutionError(f"Failed to archive email: {e}")
+            self.logger.error(f"Failed to archive emails: {e}")
+            raise ToolExecutionError(f"Failed to archive emails: {e}")
