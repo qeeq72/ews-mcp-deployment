@@ -72,6 +72,12 @@ services:
       # body field at all. Wires them into the per-item shape the same way
       # GetEmailDetailsTool already does. See patches/email_tools.py.
       - ./patches/email_tools.py:/app/src/tools/email_tools.py:ro
+      # Patch: upstream create_appointment calls bare item.save(), which in
+      # exchangelib defaults to send_meeting_invitations=SEND_TO_NONE — meetings
+      # created with attendees never sent invite emails (event landed only on
+      # the organizer's calendar). Saves with SEND_TO_ALL_AND_SAVE_COPY when
+      # attendees are present. See patches/calendar_tools.py.
+      - ./patches/calendar_tools.py:/app/src/tools/calendar_tools.py:ro
     healthcheck:
       test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/health', timeout=3)"]
       interval: 30s
