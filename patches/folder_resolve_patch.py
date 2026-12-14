@@ -1,47 +1,134 @@
-"""App-only-OAuth-safe folder resolver (deployment patch, monkey-patch).
+"""App-only-OAuth-safe folder access (deployment patch, monkey-patches).
 
 Bind-mounted at ``/app/src/folder_resolve_patch.py`` and activated by a one-line
 ``apply()`` call from the main.py patch. Standalone new module.
 
-Problem: upstream ``resolve_folder_for_account`` (in ``tools/email_tools.py``)
-resolves a folder name/path by walking ``current_folder.children`` /
-``account.root`` (its nested ``traverse_folder_path`` / ``search_folder_tree``).
-Those build exchangelib's ``Root._folders_map`` — a DEEP traversal of the mailbox
-root that hits non-IPM system folders app-only OAuth cannot read -> "Not allowed
-to access Non IPM folder." So any tool resolving a subfolder / custom folder by
-name or path (``read_emails folder=Archive``, ``move_email`` by path,
-``search_emails`` in a subfolder, rule destinations) blew up — including reading
-back what ``archive_email`` just filed.
+Root cause: exchangelib answers ``folder.children`` (and so ``walk()`` /
+``glob()`` / ``tree()``) from ``Root._folders_map`` — a DEEP FindFolder from the
+mailbox's system root that touches non-IPM folders app-only OAuth cannot read
+-> "Not allowed to access Non IPM folder." The failure isn't cached, so every
+``.children`` call rebuilds the map and fails again. Upstream mostly swallows
+it, so tools "worked" but saw nothing: ``list_folders`` returned only the root
+(logs: 7/7 calls "Listed 1 folder(s)"), ``search_by_conversation`` returned 0
+results, ``move_email destination_folder_id`` failed for every folder.
 
-Fix: a drop-in replacement that never touches ``.children`` / ``account.root``.
-It reaches folders through DIRECT GetFolder (the distinguished-folder map for
-standard folders; ``account.msg_folder_root`` for the top-level anchor — both
-verified reachable under app-only OAuth) and enumerates children with the
-``FindFolder`` EWS service scoped to a reachable parent (``FolderCollection.
-find_folders`` — a direct service call, not the map). This also lifts the old
-limitation: top-level custom folders (siblings of Inbox) now resolve, because
-``msg_folder_root`` is reachable and its shallow children are IPM.
+``apply()`` installs:
 
-``apply()`` rebinds the name in every module that references it: ``email_tools``
-(bare-name callers), ``rule_tools`` (bound at its import), and ``utils`` (where
-``folder_tools`` lazily imports it). Python resolves the global at call time, so
-rebinding the module attribute redirects all callers.
+1. ``BaseFolder.children`` -> one SHALLOW ``FindFolder`` scoped to the folder
+   itself (``FolderCollection.find_folders`` — a direct service call, no map).
+   Fixes every ``.children`` / ``walk()`` caller at once. One request per
+   folder (cached for a few seconds); leaves (``child_folder_count == 0``) cost
+   no request.
+2. ``find_folder_by_id`` (tools/folder_tools.py) -> one direct ``GetFolder`` by
+   id instead of a recursive walk of the whole tree. Fixes ``move_email`` /
+   ``copy_email`` ``destination_folder_id`` and every ``parent_folder_id``.
+3. ``get_standard_folder_map`` -> same map, but ``"root"`` is
+   ``account.msg_folder_root`` (Top of Information Store, IPM) instead of the
+   non-IPM system root. ``list_folders`` / ``find_folder`` default to "root".
+4. ``resolve_folder_for_account`` -> a resolver that never touches the map,
+   anchored on ``msg_folder_root`` (standard name -> Archive alias -> id ->
+   path -> bare name).
+5. ``find_message_for_account`` (utils.py) -> one folder-agnostic GetItem.
+   Upstream first listed the subfolders of five standard folders (five failing
+   map builds per lookup) before a GetItem that finds the item in any folder
+   anyway, and returned GetItem's exception objects as if they were the item.
+
+Names imported by-name into upstream modules are rebound in every module of
+this package that still points at the original function; Python resolves
+globals at call time, so all callers follow.
 
 exchangelib + stdlib only — no new dependencies.
 """
 
-from exchangelib.folders import FolderCollection
+import logging
+import sys
+import time
+
+from exchangelib.folders import BaseFolder, Folder, FolderCollection
 
 from .exceptions import ToolExecutionError
+from . import utils as _utils
 from .utils import safe_get
 from .tools import email_tools as _email_tools
-from .tools.folder_tools import get_standard_folder_map, find_folder_by_id
+from .tools import folder_tools as _folder_tools
 from .tools.email_tools import is_exchange_folder_id
 from .archive_email import get_archive_folder
+
+log = logging.getLogger(__name__)
 
 # Names that should resolve to the mailbox's standard one-click Archive folder,
 # regardless of its localized display name.
 _ARCHIVE_ALIASES = {"archive", "архив"}
+
+# Captured before apply() rebinds them; _rebind() skips this module so these
+# keep pointing at the upstream originals.
+_orig_get_standard_folder_map = _folder_tools.get_standard_folder_map
+_orig_find_folder_by_id = _folder_tools.find_folder_by_id
+_orig_find_message_for_account = _utils.find_message_for_account
+
+
+# ponytail: tiny TTL cache keyed by folder id (EWS folder ids are unique across
+# mailboxes). Upstream touches .children up to 3x per folder in one walk
+# (hasattr, truthiness, loop); a folder created/renamed elsewhere shows up after
+# at most _CHILDREN_TTL seconds.
+_CHILDREN_TTL = 5.0
+_children_cache = {}
+
+
+def _shallow_children(self):
+    """``BaseFolder.children`` without ``Root._folders_map``: one shallow FindFolder."""
+    if getattr(self, "child_folder_count", None) == 0:
+        return FolderCollection(account=self.account, folders=[])
+    now = time.monotonic()
+    hit = _children_cache.get(self.id) if self.id else None
+    if hit and hit[0] > now:
+        folders = hit[1]
+    else:
+        found = FolderCollection(account=self.account, folders=[self]).find_folders(depth="Shallow")
+        folders = [f for f in found if not isinstance(f, Exception)]
+        if self.id:
+            if len(_children_cache) > 1000:
+                _children_cache.clear()
+            _children_cache[self.id] = (now + _CHILDREN_TTL, folders)
+    return FolderCollection(account=self.account, folders=folders)
+
+
+def find_folder_by_id(parent, target_id):
+    """Drop-in for upstream ``find_folder_by_id``: one direct GetFolder by id.
+
+    ``parent`` is kept for signature compatibility — every upstream caller passes
+    ``account.root`` ("anywhere in the mailbox"), which a by-id GetFolder already
+    is. Returns None if the id is unknown or unreachable (e.g. a non-IPM folder);
+    callers turn that into their own "not found" error.
+    """
+    account = parent.account
+    try:
+        for f in FolderCollection(
+            account=account, folders=[Folder(root=account.root, id=target_id)]
+        ).resolve():
+            if not isinstance(f, Exception):
+                return f
+            log.warning("GetFolder by id failed: %s", f)
+    except Exception as e:
+        log.warning("GetFolder by id failed: %s", e)
+    return None
+
+
+def get_standard_folder_map(account):
+    """Upstream map, but "root" is msg_folder_root (IPM) — the system root is non-IPM."""
+    folder_map = _orig_get_standard_folder_map(account)
+    folder_map["root"] = account.msg_folder_root
+    return folder_map
+
+
+def find_message_for_account(account, message_id):
+    """Drop-in for upstream ``find_message_for_account``: one GetItem by id."""
+    items = list(account.fetch(ids=[(message_id, None)]))
+    item = items[0] if items else None
+    if item is None or isinstance(item, Exception):
+        detail = f" ({type(item).__name__}: {item})" if item is not None else ""
+        raise ToolExecutionError(f"Message not found: {message_id}{detail}")
+    return item
 
 
 def _find_child(account, parent, name):
@@ -88,13 +175,9 @@ async def resolve_folder_for_account(account, folder_identifier: str):
     if low in folder_map:
         return folder_map[low]
 
-    # Try 2: explicit Exchange folder ID. Upstream walks account.root (builds the
-    # map); guard it so a non-IPM failure degrades to a clean error.
+    # Try 2: explicit Exchange folder ID — direct GetFolder.
     if is_exchange_folder_id(folder_identifier):
-        try:
-            found = find_folder_by_id(account.root, folder_identifier)
-        except Exception:
-            found = None
+        found = find_folder_by_id(account.root, folder_identifier)
         if found:
             return found
         raise ToolExecutionError(
@@ -143,20 +226,34 @@ async def resolve_folder_for_account(account, folder_identifier: str):
     raise ToolExecutionError(
         f"Folder '{folder_identifier}' not found. Standard folders: "
         f"{', '.join(folder_map.keys())}. For nested folders use a path "
-        f"(e.g. 'Inbox/Sub')."
+        f"(e.g. 'Inbox/Sub'), or find_folder to look it up."
     )
 
 
+def _rebind(old, new):
+    """Point every attribute in this package that is ``old`` at ``new``."""
+    pkg = __name__.rpartition(".")[0] + "."
+    this = sys.modules[__name__]
+    for name, mod in list(sys.modules.items()):
+        if mod is None or mod is this or not name.startswith(pkg):
+            continue
+        for attr, val in list(vars(mod).items()):
+            if val is old:
+                setattr(mod, attr, new)
+
+
 def apply():
-    """Rebind resolve_folder_for_account in every module that references it."""
+    """Install the fixes above (see module docstring)."""
+    BaseFolder.children = property(_shallow_children)
+    _rebind(_orig_find_folder_by_id, find_folder_by_id)
+    _rebind(_orig_get_standard_folder_map, get_standard_folder_map)
+    _rebind(_orig_find_message_for_account, find_message_for_account)
+
     _email_tools.resolve_folder_for_account = resolve_folder_for_account
     try:
         from .tools import rule_tools as _rule_tools
         _rule_tools.resolve_folder_for_account = resolve_folder_for_account
     except Exception:
         pass
-    try:
-        from . import utils as _utils
-        _utils.resolve_folder_for_account = resolve_folder_for_account
-    except Exception:
-        pass
+    # folder_tools lazily does `from ..utils import resolve_folder_for_account`.
+    _utils.resolve_folder_for_account = resolve_folder_for_account

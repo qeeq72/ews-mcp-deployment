@@ -879,27 +879,34 @@ class EWSMCPServer:
         # --- END PATCH ---------------------------------------------------------
 
         # --- PATCH: app-only-safe email archiving ------------------------------
-        # Upstream has no archive tool, and move_email/manage_folder can't reach a
-        # top-level Archive folder under app-only OAuth (they enumerate via
-        # account.root -> Root._folders_map -> "Not allowed to access Non IPM
-        # folder"). archive_email get-or-creates a real top-level Archive folder
-        # under account.msg_folder_root (reached by direct GetFolder + FindFolder/
-        # CreateFolder services, no map) and moves the message there. New tool;
-        # the DISABLED_TOOLS blocklist below can still drop it by name.
+        # Upstream has no archive tool. archive_email moves messages to the
+        # mailbox's standard one-click Archive folder, fetched by its EWS
+        # distinguished id "archive" (direct GetFolder, locale-proof, no folder
+        # map). New tool; the DISABLED_TOOLS blocklist below can still drop it.
         if self.settings.enable_email:
             from .archive_email import ArchiveEmailTool
             _arch_tool = ArchiveEmailTool(self.ews_client)
             self.tools[_arch_tool.get_schema()["name"]] = _arch_tool
         # --- END PATCH ---------------------------------------------------------
 
-        # --- PATCH: app-only-safe folder resolver (monkey-patch) ---------------
-        # Upstream resolve_folder_for_account walks .children / account.root to
-        # resolve a folder name/path, building Root._folders_map (deep root
-        # traversal -> non-IPM error under app-only OAuth). This rebinds it to a
-        # FindFolder-service-based resolver (anchored on msg_folder_root via direct
-        # GetFolder) so read_emails / move_email / search_emails / rule
-        # destinations can reach subfolders and top-level custom folders (e.g.
-        # reading back the Archive folder). See folder_resolve_patch.py.
+        # --- PATCH: Outlook master categories ----------------------------------
+        # Upstream never reads the master category list. list_categories exposes
+        # it (CategoryList user configuration, see categories.py); update_email's
+        # add_categories is validated against it. New tool; the DISABLED_TOOLS
+        # blocklist below can still drop it by name.
+        if self.settings.enable_email:
+            from .categories import ListCategoriesTool
+            _cat_tool = ListCategoriesTool(self.ews_client)
+            self.tools[_cat_tool.get_schema()["name"]] = _cat_tool
+        # --- END PATCH ---------------------------------------------------------
+
+        # --- PATCH: app-only-safe folder access (monkey-patches) ---------------
+        # exchangelib's folder.children builds Root._folders_map (deep root
+        # traversal -> non-IPM error under app-only OAuth), so list_folders saw no
+        # subfolders, folder-id lookups failed and name/path resolution broke.
+        # apply() swaps in shallow-FindFolder children, by-id GetFolder, a
+        # msg_folder_root-based "root" and a map-free resolver.
+        # See folder_resolve_patch.py.
         from . import folder_resolve_patch
         folder_resolve_patch.apply()
         # --- END PATCH ---------------------------------------------------------

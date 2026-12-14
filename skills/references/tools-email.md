@@ -163,28 +163,51 @@ Delete an email by ID. Default is soft delete (moves to Deleted Items). Set ``pe
 | `hard_delete` | boolean |  | Alias for 'permanent'. |
 | `target_mailbox` | string |  | Email address to delete from (requires impersonation/delegate access) |
 
+> **Batch tools** — `move_email`, `archive_email` and `update_email` take
+> `message_ids` (1–10 per call) and return `succeeded` / `failed` per email;
+> `success` is `false` if any email failed. A moved/archived email gets a new id:
+> `succeeded[].new_message_id`.
+
 ### `mcp_outlook_move_email`
 
-Move an email to a different folder.
+Move up to 10 emails to a folder in one call. Returns per-email status. A moved email gets a NEW id (new_message_id): use it for any follow-up call on that email.
 
 | param | type | req | notes |
 |---|---|---|---|
-| `message_id` | string | ✓ | Email message ID to move |
+| `message_ids` | array | ✓ | Email message IDs, 1-10 per call. For a single email pass a one-element list. |
 | `destination_folder` | string |  | Destination folder name or path (e.g. inbox, Inbox/Projects) |
-| `destination_folder_id` | string |  | Destination folder ID (alternative to destination_folder) |
+| `destination_folder_id` | string |  | Destination folder ID from list_folders / find_folder (alternative to destination_folder) |
+| `target_mailbox` | string |  | Email address to operate on (requires impersonation/delegate access) |
+
+### `mcp_outlook_archive_email`
+
+Archive up to 10 emails in one call by moving them to the mailbox's standard Archive folder — the exact folder Outlook's one-click Archive uses (resolved by its EWS distinguished id, so it is correct on any mailbox language). Returns per-email status. An archived email gets a NEW id (new_message_id).
+
+| param | type | req | notes |
+|---|---|---|---|
+| `message_ids` | array | ✓ | Email message IDs, 1-10 per call. For a single email pass a one-element list. |
 | `target_mailbox` | string |  | Email address to operate on (requires impersonation/delegate access) |
 
 ### `mcp_outlook_update_email`
 
-Update email properties (read status, flags, categories, importance).
+Update properties of up to 10 emails in one call (read status, flags, categories, importance). Categories are added/removed, never replaced wholesale; see list_categories for valid names. Returns per-email status.
 
 | param | type | req | notes |
 |---|---|---|---|
-| `message_id` | string | ✓ | Email message ID |
+| `message_ids` | array | ✓ | Email message IDs, 1-10 per call. For a single email pass a one-element list. |
 | `is_read` | boolean |  | Mark as read (true) or unread (false) |
-| `categories` | array |  | Email categories (labels) |
+| `add_categories` | array |  | Categories to add (kept alongside existing ones). Must be names from list_categories (case-insensitive). |
+| `remove_categories` | array |  | Categories to remove (case-insensitive). Any name, so stray categories not in the master list can be cleaned up. |
 | `flag_status` | string |  | Flag status  **enum:** NotFlagged, Flagged, Complete |
 | `importance` | string |  | Email importance level  **enum:** Low, Normal, High |
+| `target_mailbox` | string |  | Email address to operate on (requires impersonation/delegate access) |
+
+### `mcp_outlook_list_categories`
+
+List the mailbox's Outlook master categories (name + colour preset). update_email add_categories accepts only these names.
+
+| param | type | req | notes |
+|---|---|---|---|
 | `target_mailbox` | string |  | Email address to operate on (requires impersonation/delegate access) |
 
 ### `mcp_outlook_copy_email`
@@ -311,9 +334,8 @@ Attach an existing email as an embedded message to a draft in the Drafts folder.
 
 ### `mcp_outlook_search_by_conversation`
 
-> **Disabled by default** in this deployment (in `DISABLED_TOOLS`): it walks every
-> mail folder under `account.root`, which app-only OAuth is refused ("No mail
-> folders available to search"). Calls return 404. Use `search_emails` instead.
+> The default full walk costs roughly two EWS requests per mail folder; with a
+> narrow `search_scope` (`include_all_folders=false`) it is a handful.
 
 Find every email sharing a conversation thread. Defaults to searching ALL mail folders (recursively from root) so archive / labelled messages are included. Pass ``include_all_folders=false`` + ``search_scope`` to restrict the scope.
 

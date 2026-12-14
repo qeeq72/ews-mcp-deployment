@@ -57,16 +57,21 @@ services:
       # New module (not an upstream file): get_calendar override that adds each
       # event's Teams join_url (upstream omits it). See patches/calendar_links.py.
       - ./patches/calendar_links.py:/app/src/calendar_links.py:ro
-      # New module (not an upstream file): archive_email tool. Archives mail by
-      # moving it to a real top-level Archive folder under msg_folder_root without
+      # New module (not an upstream file): archive_email tool. Moves mail to the
+      # standard one-click Archive folder (EWS distinguished id "archive"), without
       # enumerating non-IPM folders (which app-only OAuth can't read).
       # See patches/archive_email.py.
       - ./patches/archive_email.py:/app/src/archive_email.py:ro
-      # New module (not an upstream file): monkey-patches resolve_folder_for_account
-      # with a FindFolder-based resolver so read_emails/move_email/search can reach
-      # subfolders and top-level custom folders under app-only OAuth (upstream walks
+      # New module (not an upstream file): monkey-patches exchangelib folder
+      # enumeration (.children -> shallow FindFolder), find_folder_by_id (direct
+      # GetFolder), the "root" standard folder and resolve_folder_for_account, so
+      # list_folders / folder ids / paths work under app-only OAuth (upstream walks
       # account.root -> non-IPM). See patches/folder_resolve_patch.py.
       - ./patches/folder_resolve_patch.py:/app/src/folder_resolve_patch.py:ro
+      # New module (not an upstream file): list_categories tool (Outlook master
+      # category list) + validation of update_email add_categories.
+      # See patches/categories.py.
+      - ./patches/categories.py:/app/src/categories.py:ro
       # Patch: upstream read_emails parses format/include_body/trim_quoted but
       # never uses them — every item always got a 200-char preview only, no
       # body field at all. Wires them into the per-item shape the same way

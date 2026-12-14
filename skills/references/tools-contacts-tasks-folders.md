@@ -113,7 +113,7 @@ Delete a task.
 
 ### `mcp_outlook_list_folders`
 
-List mailbox folder hierarchy.
+List mailbox folder hierarchy. `root` is the top of the mailbox (Top of Information Store). Each folder carries `id`, `name`, `children`; one EWS request per listed folder, so keep `depth` small.
 
 | param | type | req | notes |
 |---|---|---|---|
@@ -126,9 +126,9 @@ List mailbox folder hierarchy.
 
 ### `mcp_outlook_find_folder`
 
-> **Disabled by default** in this deployment (in `DISABLED_TOOLS`): it traverses
-> non-IPM folders, which app-only OAuth is refused ("Not allowed to access Non
-> IPM folder"). Calls return 404. Use `list_folders` to locate folders.
+> Returns each match's full `path` and `id` — the way to target a nested folder
+> in `move_email` (a bare name only resolves at the top level or directly under
+> Inbox).
 
 Find folder candidates by name/path with exact, prefix, contains, or fuzzy matching.
 
@@ -145,9 +145,10 @@ Find folder candidates by name/path with exact, prefix, contains, or fuzzy match
 
 ### `mcp_outlook_manage_folder`
 
-> **Disabled by default** in this deployment (in `DISABLED_TOOLS`): create/rename/
-> delete/move all traverse non-IPM folders, which app-only OAuth is refused
-> ("Not allowed to access Non IPM folder"). Calls return 404.
+> **Disabled by default** in this deployment (in `DISABLED_TOOLS`): under app-only
+> OAuth every action succeeds on the server and then reports an error (the
+> post-save folder-cache update walks non-IPM folders), and `permanent=false`
+> still HARD-deletes (exchangelib folders have no move-to-trash). Calls return 404.
 
 Create, delete, rename, or move a mailbox folder.
 

@@ -2421,46 +2421,121 @@ class DeleteEmailTool(BaseTool):
             )
 
 
+# --- PATCH: batch message ops (message_ids, max 10, per-item status) ---------
+# move_email / update_email / archive_email take a list of ids instead of one
+# message_id. The cap bounds the damage of an over-broad selection (the agent
+# selects with search_emails first). Every id gets its own status; ``success``
+# is False if any id failed.
+from itertools import zip_longest
+
+MAX_BATCH_IDS = 10
+
+MESSAGE_IDS_SCHEMA = {
+    "type": "array",
+    "items": {"type": "string"},
+    "minItems": 1,
+    "maxItems": MAX_BATCH_IDS,
+    "description": (
+        f"Email message IDs, 1-{MAX_BATCH_IDS} per call. "
+        "For a single email pass a one-element list."
+    ),
+}
+
+
+def message_ids_arg(kwargs):
+    """Validated, de-duplicated ``message_ids`` from tool kwargs."""
+    ids = kwargs.get("message_ids")
+    if not isinstance(ids, list) or not ids or not all(isinstance(i, str) and i.strip() for i in ids):
+        raise ToolExecutionError("message_ids must be a non-empty list of message ID strings")
+    ids = list(dict.fromkeys(i.strip() for i in ids))
+    if len(ids) > MAX_BATCH_IDS:
+        raise ToolExecutionError(
+            f"Too many message_ids: {len(ids)} (max {MAX_BATCH_IDS} per call). Split into batches."
+        )
+    return ids
+
+
+def error_text(e):
+    return f"{type(e).__name__}: {e}"
+
+
+def batch_response(verb, succeeded, failed, **extra):
+    """Per-item result; ``success`` is False if any item failed."""
+    response = format_success_response(
+        f"{verb} {len(succeeded)} of {len(succeeded) + len(failed)} email(s)",
+        succeeded=succeeded,
+        failed=failed,
+        **extra,
+    )
+    response["success"] = not failed
+    return response
+
+
+def bulk_move_messages(account, ids, folder):
+    """Move ``ids`` to ``folder`` -> (succeeded, failed).
+
+    One MoveItem per id: in a single multi-id MoveItem, exchangelib RAISES on
+    some per-item errors (e.g. ErrorMoveCopyFailed, ErrorAccessDenied) after EWS
+    already moved the others, losing every per-id status. At <= 10 ids the extra
+    requests are cheap. EWS gives a moved item a NEW id: ``new_message_id``.
+    """
+    succeeded, failed = [], []
+    for message_id in ids:
+        try:
+            res = account.bulk_move(ids=[(message_id, None)], to_folder=folder)
+            res = res[0] if res else None
+            if isinstance(res, Exception):
+                raise res
+        except Exception as e:
+            failed.append({"message_id": message_id, "error": error_text(e)})
+            continue
+        new_id = res[0] if isinstance(res, tuple) else res
+        succeeded.append({"message_id": message_id, "new_message_id": ews_id_to_str(new_id)})
+    return succeeded, failed
+
+
 class MoveEmailTool(BaseTool):
     """Tool for moving emails between folders."""
 
     def get_schema(self) -> Dict[str, Any]:
         return {
             "name": "move_email",
-            "description": "Move an email to a different folder.",
+            "description": (
+                f"Move up to {MAX_BATCH_IDS} emails to a folder in one call. Returns "
+                "per-email status. A moved email gets a NEW id (new_message_id): use "
+                "it for any follow-up call on that email."
+            ),
             "inputSchema": {
                 "type": "object",
                 "properties": {
-                    "message_id": {
-                        "type": "string",
-                        "description": "Email message ID to move"
-                    },
+                    "message_ids": MESSAGE_IDS_SCHEMA,
                     "destination_folder": {
                         "type": "string",
                         "description": "Destination folder name or path (e.g. inbox, Inbox/Projects)"
                     },
                     "destination_folder_id": {
                         "type": "string",
-                        "description": "Destination folder ID (alternative to destination_folder)"
+                        "description": (
+                            "Destination folder ID from list_folders / find_folder "
+                            "(alternative to destination_folder)"
+                        )
                     },
                     "target_mailbox": {
                         "type": "string",
                         "description": "Email address to operate on (requires impersonation/delegate access)"
                     }
                 },
-                "required": ["message_id"]
+                "required": ["message_ids"]
             }
         }
 
     async def execute(self, **kwargs) -> Dict[str, Any]:
-        """Move email to folder."""
-        message_id = kwargs.get("message_id")
+        """Move emails to a folder."""
+        ids = message_ids_arg(kwargs)
         destination_folder = kwargs.get("destination_folder")
         destination_folder_id = kwargs.get("destination_folder_id")
         target_mailbox = kwargs.get("target_mailbox")
 
-        if not message_id:
-            raise ToolExecutionError("message_id is required")
         if not destination_folder and not destination_folder_id:
             raise ToolExecutionError("Either destination_folder or destination_folder_id is required")
 
@@ -2469,12 +2544,8 @@ class MoveEmailTool(BaseTool):
             account = self.get_account(target_mailbox)
             mailbox = self.get_mailbox_info(target_mailbox)
 
-            # Issue #112: when ``destination_folder_id`` is supplied, resolve
-            # by ID directly rather than running through the generic resolver.
-            # The generic resolver does path / name / prefix heuristics that
-            # waste round-trips and can mis-route on folders whose display
-            # names happen to look like an Exchange ID. Explicit ID inputs
-            # should be a single ID lookup.
+            # Issue #112: an explicit destination_folder_id is a single by-id
+            # lookup (folder_resolve_patch makes it a direct GetFolder).
             if destination_folder_id:
                 dest_folder = find_folder_by_id(account.root, destination_folder_id)
                 if dest_folder is None:
@@ -2486,48 +2557,63 @@ class MoveEmailTool(BaseTool):
                 dest_folder = await resolve_folder_for_account(account, destination_folder)
                 dest_name = safe_get(dest_folder, "name", destination_folder)
 
-            # Find message across all folders (including custom subfolders)
-            item = find_message_for_account(account, message_id)
-            item.move(dest_folder)
+            succeeded, failed = bulk_move_messages(account, ids, dest_folder)
 
-            self.logger.info(f"Email {message_id} moved to {dest_name} in mailbox: {mailbox}")
-
-            return format_success_response(
-                f"Email moved to {dest_name}",
-                message_id=message_id,
-                destination_folder=dest_name,
-                mailbox=mailbox
+            self.logger.info(
+                f"Moved {len(succeeded)}/{len(ids)} email(s) to {dest_name} in mailbox: {mailbox}"
+            )
+            return batch_response(
+                f"Moved to {dest_name}:", succeeded, failed,
+                destination_folder=dest_name, mailbox=mailbox,
             )
 
         except ToolExecutionError:
             raise
         except Exception as e:
-            self.logger.error(f"Failed to move email: {e}")
-            raise ToolExecutionError(f"Failed to move email: {e}")
+            self.logger.error(f"Failed to move emails: {e}")
+            raise ToolExecutionError(f"Failed to move emails: {e}")
+# --- END PATCH ---
 
 
+# --- PATCH: batch message ops + categories — UpdateEmailTool takes message_ids,
+# adds/removes categories instead of replacing the whole list (add_categories is
+# validated against the master list, see categories.py), and saves only the
+# changed fields (upstream's bare save() rewrote every field) -----------------
 class UpdateEmailTool(BaseTool):
     """Tool for updating email properties."""
 
     def get_schema(self) -> Dict[str, Any]:
         return {
             "name": "update_email",
-            "description": "Update email properties (read status, flags, categories, importance).",
+            "description": (
+                f"Update properties of up to {MAX_BATCH_IDS} emails in one call (read "
+                "status, flags, categories, importance). Categories are added/removed, "
+                "never replaced wholesale; see list_categories for valid names. "
+                "Returns per-email status."
+            ),
             "inputSchema": {
                 "type": "object",
                 "properties": {
-                    "message_id": {
-                        "type": "string",
-                        "description": "Email message ID"
-                    },
+                    "message_ids": MESSAGE_IDS_SCHEMA,
                     "is_read": {
                         "type": "boolean",
                         "description": "Mark as read (true) or unread (false)"
                     },
-                    "categories": {
+                    "add_categories": {
                         "type": "array",
                         "items": {"type": "string"},
-                        "description": "Email categories (labels)"
+                        "description": (
+                            "Categories to add (kept alongside existing ones). Must be "
+                            "names from list_categories (case-insensitive)."
+                        )
+                    },
+                    "remove_categories": {
+                        "type": "array",
+                        "items": {"type": "string"},
+                        "description": (
+                            "Categories to remove (case-insensitive). Any name, so stray "
+                            "categories not in the master list can be cleaned up."
+                        )
                     },
                     "flag_status": {
                         "type": "string",
@@ -2544,72 +2630,99 @@ class UpdateEmailTool(BaseTool):
                         "description": "Email address to operate on (requires impersonation/delegate access)"
                     }
                 },
-                "required": ["message_id"]
+                "required": ["message_ids"]
             }
         }
 
     async def execute(self, **kwargs) -> Dict[str, Any]:
         """Update email properties."""
-        message_id = kwargs.get("message_id")
+        ids = message_ids_arg(kwargs)
         target_mailbox = kwargs.get("target_mailbox")
 
-        if not message_id:
-            raise ToolExecutionError("message_id is required")
+        if "flag_status" in kwargs and kwargs["flag_status"] not in FLAG_STATUS_MAP:
+            raise ToolExecutionError(
+                f"Invalid flag_status: {kwargs['flag_status']}. "
+                f"Valid values: {', '.join(FLAG_STATUS_MAP.keys())}"
+            )
+
+        # exchangelib field name -> new value, identical for every email
+        changes = {}
+        if "is_read" in kwargs:
+            changes["is_read"] = kwargs["is_read"]
+        if "flag_status" in kwargs:
+            changes["flag_status_value"] = FLAG_STATUS_MAP[kwargs["flag_status"]]
+        if "importance" in kwargs:
+            changes["importance"] = kwargs["importance"]
+        add = kwargs.get("add_categories") or []
+        drop = {c.strip().lower() for c in kwargs.get("remove_categories") or []}
+        if not changes and not add and not drop:
+            raise ToolExecutionError(
+                "Nothing to update: pass is_read, add_categories, remove_categories, "
+                "flag_status or importance"
+            )
+        updates = {
+            k: kwargs[k]
+            for k in ("is_read", "add_categories", "remove_categories", "flag_status", "importance")
+            if k in kwargs
+        }
 
         try:
             # Get account (primary or impersonated)
             account = self.get_account(target_mailbox)
             mailbox = self.get_mailbox_info(target_mailbox)
 
-            # Find the message across common folders
-            message = find_message_for_account(account, message_id)
+            warning = None
+            if add:
+                from ..categories import canonical_categories
+                add, warning = canonical_categories(account, add)
 
-            # Track what was updated
-            updates = {}
+            # One GetItem for the whole batch (nothing changed yet if it raises);
+            # per-id errors come back as exceptions. Only categories is read —
+            # save(update_fields) needs just id + changekey for the rest.
+            items = list(account.fetch(ids=[(i, None) for i in ids], only_fields=["categories"]))
+            succeeded, failed = [], []
+            for message_id, message in zip_longest(ids, items):
+                if message is None or isinstance(message, Exception):
+                    failed.append({
+                        "message_id": message_id,
+                        "error": error_text(message) if message is not None else "Message not found",
+                    })
+                    continue
+                try:
+                    fields = dict(changes)
+                    if add or drop:
+                        # Merge into this email's own categories; removal wins.
+                        cats = list(message.categories or [])
+                        have = {c.lower() for c in cats}
+                        for c in add:
+                            if c.lower() not in have:
+                                cats.append(c)
+                                have.add(c.lower())
+                        fields["categories"] = [c for c in cats if c.lower() not in drop] or None
+                    for field_name, value in fields.items():
+                        setattr(message, field_name, value)
+                    message.save(update_fields=list(fields))
+                    entry = {"message_id": message_id}
+                    if "categories" in fields:
+                        entry["categories"] = fields["categories"] or []
+                    succeeded.append(entry)
+                except Exception as e:
+                    failed.append({"message_id": message_id, "error": error_text(e)})
 
-            # Update read status
-            if "is_read" in kwargs:
-                message.is_read = kwargs["is_read"]
-                updates["is_read"] = kwargs["is_read"]
-
-            # Update categories
-            if "categories" in kwargs:
-                message.categories = kwargs["categories"]
-                updates["categories"] = kwargs["categories"]
-
-            # Update flag status using ExtendedProperty
-            if "flag_status" in kwargs:
-                flag_value = FLAG_STATUS_MAP.get(kwargs["flag_status"])
-                if kwargs["flag_status"] not in FLAG_STATUS_MAP:
-                    raise ToolExecutionError(
-                        f"Invalid flag_status: {kwargs['flag_status']}. "
-                        f"Valid values: {', '.join(FLAG_STATUS_MAP.keys())}"
-                    )
-                message.flag_status_value = flag_value
-                updates["flag_status"] = kwargs["flag_status"]
-
-            # Update importance
-            if "importance" in kwargs:
-                message.importance = kwargs["importance"]
-                updates["importance"] = kwargs["importance"]
-
-            # Save changes
-            message.save()
-
-            self.logger.info(f"Email {message_id} updated in mailbox {mailbox}: {updates}")
-
-            return format_success_response(
-                "Email updated successfully",
-                message_id=message_id,
-                updates=updates,
-                mailbox=mailbox
+            self.logger.info(
+                f"Updated {len(succeeded)}/{len(ids)} email(s) in mailbox {mailbox}: {updates}"
+            )
+            extra = {"warning": warning} if warning else {}
+            return batch_response(
+                "Updated", succeeded, failed, updates=updates, mailbox=mailbox, **extra
             )
 
         except ToolExecutionError:
             raise
         except Exception as e:
-            self.logger.error(f"Failed to update email: {e}")
-            raise ToolExecutionError(f"Failed to update email: {e}")
+            self.logger.error(f"Failed to update emails: {e}")
+            raise ToolExecutionError(f"Failed to update emails: {e}")
+# --- END PATCH ---
 
 
 class CopyEmailTool(BaseTool):
