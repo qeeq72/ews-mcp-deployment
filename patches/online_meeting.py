@@ -73,6 +73,7 @@ class CreateOnlineMeetingTool(BaseTool):
                     "location": {"type": "string", "description": "Physical location (optional; the Teams link is added regardless)"},
                     "attendees": {"type": "array", "items": {"type": "string"}, "description": "Attendee email addresses (optional). NOTE: Graph emails invites on creation."},
                     "target_mailbox": {"type": "string", "description": "Mailbox to create the meeting in (defaults to the configured EWS_EMAIL). The app's access policy must cover it."},
+                    "allow_transcription": {"type": "boolean", "description": "Optional. true/false sets Graph onlineMeeting.allowTranscription (whether transcription may be used in this meeting). Omit to leave Graph/Teams defaults. Auto-start transcription is NOT controlled here; it comes from the Teams meeting policy."},
                 },
                 "required": ["subject", "start_time", "end_time"],
             },
@@ -179,6 +180,36 @@ class CreateOnlineMeetingTool(BaseTool):
 
         self.logger.info(f"Created Teams online meeting: {kwargs['subject']}")
 
+        # Optional: set Graph onlineMeeting.allowTranscription. The event above
+        # created the underlying online meeting object; find it by joinWebUrl and
+        # PATCH it. Failure here does NOT roll back the meeting — the status is
+        # reported in the response instead. Uses the mailbox address as userId;
+        # Graph docs specify the Entra object ID, so if this fails with a userId
+        # error, resolve the object ID instead.
+        transcription_status = None
+        if kwargs.get("allow_transcription") is not None:
+            want = bool(kwargs["allow_transcription"])
+            try:
+                # Graph wants the join URL itself URL-encoded inside the filter
+                # literal, then the whole query string encoded again.
+                safe_url = urllib.parse.quote(join_url, safe="").replace("'", "''")
+                flt = urllib.parse.quote(f"JoinWebUrl eq '{safe_url}'")
+                found = self._graph("GET", f"{users}/onlineMeetings?$filter={flt}", token)
+                items = found.get("value") or []
+                if not items:
+                    raise ToolExecutionError("online meeting object not found by joinWebUrl")
+                om_id = urllib.parse.quote(items[0]["id"])
+                self._graph("PATCH", f"{users}/onlineMeetings/{om_id}", token,
+                            {"allowTranscription": want})
+                transcription_status = f"allowTranscription={want} applied"
+            except urllib.error.HTTPError as e:
+                detail = e.read().decode("utf-8", "replace")[:300]
+                transcription_status = f"not applied: Graph {e.code}: {detail}"
+                self.logger.warning(f"create_online_meeting: transcription setting failed: {transcription_status}")
+            except Exception as e:
+                transcription_status = f"not applied: {e}"
+                self.logger.warning(f"create_online_meeting: transcription setting failed: {e}")
+
         # Graph returns a Graph-format event id, which the EWS-based
         # delete_appointment / update_appointment / respond_to_meeting tools
         # reject ("ErrorInvalidIdMalformed"). Resolve the matching EWS item id
@@ -196,6 +227,7 @@ class CreateOnlineMeetingTool(BaseTool):
             start_time=kwargs["start_time"],
             end_time=kwargs["end_time"],
             join_url=join_url,
+            transcription=transcription_status,
             web_link=created.get("webLink"),
             mailbox=mailbox,
         )

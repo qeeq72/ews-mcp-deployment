@@ -51,6 +51,7 @@ returned as `graph_event_id`, and `id_format` tells you which form `item_id` too
 | `location` | string |  | Physical location (optional; the Teams link is added regardless) |
 | `attendees` | array |  | Attendee email addresses (optional). **Graph emails invites on creation.** |
 | `target_mailbox` | string |  | Mailbox to create the meeting in (defaults to the configured mailbox) |
+| `allow_transcription` | boolean |  | Sets the meeting's `allowTranscription` (whether transcription may be used). Omit to keep Teams defaults. Does not auto-start transcription (that is Teams policy). Best-effort: the result's `transcription` field says `applied` or `not applied: <reason>`; a failure does not undo the meeting. |
 
 > If the deployment's Azure app lacks the Graph `OnlineMeetings.ReadWrite.All`
 > permission + application access policy, this tool fails with an explicit error
