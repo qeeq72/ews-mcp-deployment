@@ -183,23 +183,25 @@ class CreateOnlineMeetingTool(BaseTool):
         # Optional: set Graph onlineMeeting.allowTranscription. The event above
         # created the underlying online meeting object; find it by joinWebUrl and
         # PATCH it. Failure here does NOT roll back the meeting — the status is
-        # reported in the response instead. Uses the mailbox address as userId;
-        # Graph docs specify the Entra object ID, so if this fails with a userId
-        # error, resolve the object ID instead.
+        # reported in the response instead.
         transcription_status = None
         if kwargs.get("allow_transcription") is not None:
             want = bool(kwargs["allow_transcription"])
             try:
+                # Graph docs require the Entra object ID as userId for
+                # /onlineMeetings; fall back to the mailbox address when it
+                # can't be resolved (e.g. the app lacks User.Read.All).
+                om_users = f"/users/{urllib.parse.quote(self._user_object_id(mailbox, token) or mailbox)}"
                 # Graph wants the join URL itself URL-encoded inside the filter
                 # literal, then the whole query string encoded again.
                 safe_url = urllib.parse.quote(join_url, safe="").replace("'", "''")
                 flt = urllib.parse.quote(f"JoinWebUrl eq '{safe_url}'")
-                found = self._graph("GET", f"{users}/onlineMeetings?$filter={flt}", token)
+                found = self._graph("GET", f"{om_users}/onlineMeetings?$filter={flt}", token)
                 items = found.get("value") or []
                 if not items:
                     raise ToolExecutionError("online meeting object not found by joinWebUrl")
                 om_id = urllib.parse.quote(items[0]["id"])
-                self._graph("PATCH", f"{users}/onlineMeetings/{om_id}", token,
+                self._graph("PATCH", f"{om_users}/onlineMeetings/{om_id}", token,
                             {"allowTranscription": want})
                 transcription_status = f"allowTranscription={want} applied"
             except urllib.error.HTTPError as e:
@@ -231,6 +233,21 @@ class CreateOnlineMeetingTool(BaseTool):
             web_link=created.get("webLink"),
             mailbox=mailbox,
         )
+
+    def _user_object_id(self, mailbox, token):
+        """Entra object ID of the user owning ``mailbox`` (primary mail or UPN).
+
+        Needs Graph ``User.Read.All`` (application). Returns None on any failure
+        so the caller can fall back to the mailbox address.
+        """
+        try:
+            addr = mailbox.replace("'", "''")
+            flt = urllib.parse.quote(f"mail eq '{addr}' or userPrincipalName eq '{addr}'")
+            matches = self._graph("GET", f"/users?$filter={flt}&$select=id", token).get("value") or []
+            return matches[0]["id"] if matches else None
+        except Exception as e:
+            self.logger.warning(f"create_online_meeting: object ID lookup failed, using mailbox address: {e}")
+            return None
 
     def _resolve_ews_id(self, mailbox, kwargs):
         """Find the just-created event in EWS and return its EWS item id.
