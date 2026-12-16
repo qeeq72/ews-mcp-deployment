@@ -63,6 +63,19 @@ Create a forward draft in the Drafts folder for review before sending.
 
 Send an email with optional attachments and CC/BCC.
 
+> **Attachment integrity (this deployment):** every `inline_attachments[].file_content`
+> payload is validated server-side before anything is sent — strict base64 decode,
+> ZIP/magic-byte format checks for DOCX/XLSX/PPTX/PDF/images, and optional
+> `expected_size_bytes` / `expected_sha256` verification per entry. A payload
+> truncated in transit (e.g. clipped while passing through LLM tool arguments —
+> the 2026-12-16 truncation incident) is **rejected with an explicit error**, never
+> silently sent as a corrupt file. When attachments are present, the response
+> carries an `attachments` array with each file's `name`, `size_bytes`, `sha256`,
+> `is_inline` and `integrity_verified` — compare it against the file on disk to
+> prove end-to-end integrity. Attachments over 50 KB sent without
+> `expected_sha256`/`expected_size_bytes` additionally produce a `warnings`
+> entry (integrity could not be proven server-side).
+
 | param | type | req | notes |
 |---|---|---|---|
 | `to` | array | ✓ | Recipient email addresses |
@@ -71,11 +84,11 @@ Send an email with optional attachments and CC/BCC.
 | `cc` | array |  | CC recipients (optional) |
 | `bcc` | array |  | BCC recipients (optional) |
 | `importance` | string |  | Email importance level (optional)  **enum:** Low, Normal, High |
-| `attachments` | array |  | Attachment file paths (optional) |
-| `inline_attachments` | array |  | Attachments as base64-encoded content. Use when file paths are not accessible (e.g. in cloud/Docker environments). |
+| `attachments` | array |  | Attachment file paths (optional — server-side filesystem only, not the caller's sandbox) |
+| `inline_attachments` | array |  | Attachments as base64-encoded content. Use when file paths are not accessible (e.g. in cloud/Docker environments). Each entry: `file_name`, `file_content` (base64), optional `content_type`, `is_inline`, `content_id`, `expected_size_bytes`, `expected_sha256`. |
 | `body_format` | string |  | Format of the supplied 'body' field. 'html' (default) — body is raw HTML, passed straight to EWS (v3.4 behaviour). 'markdown' — body is GFM markdown, converted to HTML server-side before EWS. 'text' — body is plain text, wrapped minimally so Outlook renders newlines. The user's signature is appended by EWS downstream regardless of format — it is NOT touched here.  **enum:** html, markdown, text |
 | `target_mailbox` | string |  | Email address to send on behalf of (requires impersonation/delegate access) |
-| `dry_run` | boolean |  | When true, validate inputs and build the Message object but DO NOT send. Returns the computed subject/recipients/body preview. Useful for AI agents that want to 'what would this send' before committing. |
+| `dry_run` | boolean |  | When true, validate inputs and build the Message object but DO NOT send. Returns the computed subject/recipients/body preview (plus the `attachments` integrity metadata when attachments are present). Useful for AI agents that want to 'what would this send' before committing. |
 
 ### `mcp_outlook_read_emails`
 
@@ -137,6 +150,15 @@ Get full details of a specific email by ID.
 | `format` | string |  | Body representation in the response. 'html' (default) returns the raw Outlook HTML — backward compatible with v3.4. 'markdown' converts the HTML to GFM markdown server-side (~12x fewer tokens on Outlook MSO bodies; result is cached). 'text' returns plain text only (lossy — drops links and inline images).  **enum:** html, markdown, text |
 | `trim_quoted` | boolean |  | When true and format='markdown' or 'text', strip the 'On ..., X wrote:' / '----Original Message----' history glued onto the bottom of the body. Massive savings on long threads. |
 | `include_body` | boolean |  | When false, drop the body field entirely from the response. Useful for list-style calls where the agent only needs subject + from + received_time + snippet. |
+
+**Response:** besides `attachments` (names), the `email` object carries
+`attachment_details` — one entry per attachment with `name`, `size` (decoded
+attachment bytes via GetAttachment; falls back to the store-side metadata size
+when the content cannot be fetched — that metadata value includes encoding
+overhead and is an approximation) and `sha256` (`null` when the content cannot
+be fetched). Use it to verify what was
+actually delivered against the file on disk (the 2026-12-16 incident lesson:
+`has_attachments: true` alone proves nothing).
 
 ### `mcp_outlook_get_emails_bulk`
 
@@ -278,15 +300,25 @@ Download an attachment. Provide ``attachment_id`` (from list_attachments) OR ``a
 
 Add an attachment to a draft or existing email.
 
+> **Attachment integrity (this deployment):** a `file_content` (base64)
+> payload is validated server-side before the attachment is created — strict
+> base64 decode, ZIP/magic-byte format checks for DOCX/XLSX/PPTX/PDF/images,
+> and optional `expected_size_bytes` / `expected_sha256` verification. A
+> payload truncated in transit is rejected with an explicit error instead of
+> being attached as a corrupt file. The response carries the decoded
+> `attachment_size` in bytes.
+
 | param | type | req | notes |
 |---|---|---|---|
 | `message_id` | string | ✓ | Email message ID to add attachment to |
-| `file_path` | string |  | Local file path to attach |
+| `file_path` | string |  | Local file path to attach (server-side filesystem only, not the caller's sandbox) |
 | `file_content` | string |  | Base64 encoded file content (alternative to file_path) |
 | `file_name` | string |  | File name for the attachment (required if using file_content) |
 | `content_type` | string |  | MIME content type (e.g., 'application/pdf') |
 | `is_inline` | boolean |  | Whether attachment is inline (embedded in body) |
 | `content_id` | string |  | Content-ID for inline references (e.g. 'logo123' to be cited as cid:logo123 from HTML body). Required for inline images to render. |
+| `expected_size_bytes` | integer |  | Optional. Expected decoded size in bytes; verified server-side, mismatch rejected. |
+| `expected_sha256` | string |  | Optional. Expected SHA-256 hex digest of the decoded file; verified server-side, mismatch rejected. Compute from the file on disk. |
 | `target_mailbox` | string |  | Email address to operate on (requires impersonation/delegate access) |
 
 ### `mcp_outlook_delete_attachment`

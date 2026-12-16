@@ -72,6 +72,12 @@ services:
       # category list) + validation of update_email add_categories.
       # See patches/categories.py.
       - ./patches/categories.py:/app/src/categories.py:ro
+      # New module (not an upstream file): attachment integrity guard — strict
+      # base64 validation + ZIP/magic format checks + optional expected
+      # sha256/size for inline attachments, instead of upstream's silent
+      # acceptance of truncated payloads (2026-12-16 truncation incident).
+      # See patches/attachment_guard.py.
+      - ./patches/attachment_guard.py:/app/src/attachment_guard.py:ro
       # Patch: upstream read_emails parses format/include_body/trim_quoted but
       # never uses them — every item always got a 200-char preview only, no
       # body field at all. Wires them into the per-item shape the same way

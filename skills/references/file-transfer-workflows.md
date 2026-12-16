@@ -33,17 +33,20 @@ write_file(path="/tmp/article.txt", content=text_content)
 **Step 3: Base64-encode and attach**
 ```python
 # In execute_code:
-import base64
+import base64, hashlib
 with open('/tmp/article.txt', 'rb') as f:
-    b64 = base64.b64encode(f.read()).decode('utf-8')
-print(f"B64 len: {len(b64)}")  # < ~50000 works reliably
+    raw = f.read()
+b64 = base64.b64encode(raw).decode('utf-8')
+print(f"B64 len: {len(b64)}  sha256: {hashlib.sha256(raw).hexdigest()}")  # < ~50000 works reliably
 
 # Then:
 mcp_outlook_add_attachment(
     message_id=item_id,
     file_name="Article.txt",
     file_content=b64,
-    content_type="text/plain"
+    content_type="text/plain",
+    expected_size_bytes=len(raw),                      # server verifies before attaching
+    expected_sha256=hashlib.sha256(raw).hexdigest(),   # proves the bytes arrived intact
 )
 ```
 
@@ -57,6 +60,14 @@ mcp_outlook_read_attachment(
 ```
 
 **Pitfall:** If `read_attachment` returns `content: ""`, the base64 was truncated mid-upload or the file format isn't extractable (e.g. JS-heavy HTML).
+
+**Server-side guard (this deployment):** truncated base64 is no longer sent silently.
+The MCP server strict-decodes every `file_content`, checks ZIP/magic signatures for
+DOCX/XLSX/PPTX/PDF/images, and verifies `expected_size_bytes`/`expected_sha256` when
+supplied — a clipped payload is rejected with an explicit error (2026-12-16
+truncation-incident fix). Always pass the expected size/hash: for formats without a binary
+signature (.txt/.html/.csv) it is the ONLY check that proves integrity, and large
+unverified attachments (>50 KB) come back with a `warnings` entry.
 
 ---
 
@@ -106,8 +117,8 @@ send_message(message="MEDIA:/tmp/outlook_file.txt", target="telegram")
 |---|---|---|
 | Telegram incoming | 20 MB | Bot API limit |
 | Telegram outgoing | 50 MB | Bot API limit |
-| Base64 in tool call param | ~37 KB raw (~50 KB b64) | Practical soft limit |
-| MCP `add_attachment` `file_content` | Same as tool param | No separate limit observed |
+| Base64 in tool call param | ~37 KB raw (~50 KB b64) | Practical soft limit — payload clipped above this used to be sent silently corrupt; the server now rejects detectable truncation, and unverified attachments >50 KB raise a warning. For anything larger use a direct HTTP script that reads bytes from disk (bypasses LLM args entirely). |
+| MCP `add_attachment` `file_content` | Same as tool param | Server-side validation: strict base64 + format checks + optional expected_size_bytes/expected_sha256 |
 | MCP `download_attachment` base64 | No practical limit | Returns full b64 string |
 | Curl/terminal download | Unlimited | Timeout: 180-600s |
 
