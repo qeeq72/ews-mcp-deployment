@@ -73,7 +73,8 @@ class CreateOnlineMeetingTool(BaseTool):
                     "location": {"type": "string", "description": "Physical location (optional; the Teams link is added regardless)"},
                     "attendees": {"type": "array", "items": {"type": "string"}, "description": "Attendee email addresses (optional). NOTE: Graph emails invites on creation."},
                     "target_mailbox": {"type": "string", "description": "Mailbox to create the meeting in (defaults to the configured EWS_EMAIL). The app's access policy must cover it."},
-                    "allow_transcription": {"type": "boolean", "description": "Optional. true/false sets Graph onlineMeeting.allowTranscription (whether transcription may be used in this meeting). Omit to leave Graph/Teams defaults. Auto-start transcription is NOT controlled here; it comes from the Teams meeting policy."},
+                    "allow_transcription": {"type": "boolean", "description": "Optional. true/false sets Graph onlineMeeting.allowTranscription (whether transcription may be used in this meeting). Omit to leave Graph/Teams defaults. Does NOT auto-start transcription; use record_automatically for that."},
+                    "record_automatically": {"type": "boolean", "description": "Turns on the meeting's 'Record and transcribe automatically' option (Graph onlineMeeting.recordAutomatically): recording AND transcription start when the meeting begins. Forces allowTranscription=true. Defaults to TRUE in this deployment (every meeting created here should record); pass false to opt out of recording for a single meeting. WARNING: it also records video (saved to the organizer's OneDrive, expires per the tenant retention policy, 120 days by default). If the organizer's Teams meeting policy does not allow auto recording, the setting may be rejected or silently ignored; the response's transcription field reports what was applied."},
                 },
                 "required": ["subject", "start_time", "end_time"],
             },
@@ -180,13 +181,27 @@ class CreateOnlineMeetingTool(BaseTool):
 
         self.logger.info(f"Created Teams online meeting: {kwargs['subject']}")
 
-        # Optional: set Graph onlineMeeting.allowTranscription. The event above
-        # created the underlying online meeting object; find it by joinWebUrl and
-        # PATCH it. Failure here does NOT roll back the meeting — the status is
-        # reported in the response instead.
-        transcription_status = None
+        # Optional: set Graph onlineMeeting transcription/auto-record fields.
+        # The event above created the underlying online meeting object; find it
+        # by joinWebUrl and PATCH it. Failure here does NOT roll back the
+        # meeting — the status is reported in the response instead.
+        om_fields: Dict[str, bool] = {}
         if kwargs.get("allow_transcription") is not None:
-            want = bool(kwargs["allow_transcription"])
+            om_fields["allowTranscription"] = bool(kwargs["allow_transcription"])
+        # record_automatically defaults to TRUE: this deployment's policy is that
+        # every meeting created here records and transcribes automatically.
+        # Pass false explicitly to opt out for a single meeting.
+        rec_auto = kwargs.get("record_automatically")
+        if rec_auto is None:
+            rec_auto = True
+        om_fields["recordAutomatically"] = bool(rec_auto)
+        if om_fields["recordAutomatically"]:
+            # The Teams option is "Record and transcribe automatically":
+            # it does not apply when transcription is not allowed, so a
+            # true here forces allowTranscription=true as well.
+            om_fields["allowTranscription"] = True
+        transcription_status = None
+        if om_fields:
             try:
                 # Graph docs require the Entra object ID as userId for
                 # /onlineMeetings; fall back to the mailbox address when it
@@ -201,9 +216,20 @@ class CreateOnlineMeetingTool(BaseTool):
                 if not items:
                     raise ToolExecutionError("online meeting object not found by joinWebUrl")
                 om_id = urllib.parse.quote(items[0]["id"])
-                self._graph("PATCH", f"{om_users}/onlineMeetings/{om_id}", token,
-                            {"allowTranscription": want})
-                transcription_status = f"allowTranscription={want} applied"
+                updated = self._graph("PATCH", f"{om_users}/onlineMeetings/{om_id}",
+                                      token, om_fields)
+                applied = ", ".join(f"{k}={str(v).lower()}" for k, v in om_fields.items())
+                if not updated:
+                    transcription_status = f"{applied} applied (empty PATCH response, not verified)"
+                else:
+                    # A 200 PATCH echoes the updated object back. The service
+                    # may ignore recordAutomatically when the organizer's
+                    # meeting policy has auto recording disabled, so compare
+                    # what was sent against what came back.
+                    ignored = [f"{k} (read back {updated.get(k)!r})"
+                               for k, v in om_fields.items() if updated.get(k) != v]
+                    transcription_status = (f"{applied} applied" if not ignored else
+                                            f"{applied} applied; NOT HONORED: {', '.join(ignored)}")
             except urllib.error.HTTPError as e:
                 detail = e.read().decode("utf-8", "replace")[:300]
                 transcription_status = f"not applied: Graph {e.code}: {detail}"
