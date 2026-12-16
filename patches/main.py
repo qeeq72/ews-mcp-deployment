@@ -1558,7 +1558,7 @@ class EWSMCPServer:
     # run_sse() is left untouched (its /sse clients carry no risk); when
     # include_sse=True this method *also* serves the SSE endpoints on the same
     # port, so both transports run in one process concurrently — legacy /sse
-    # clients and /mcp clients (e.g. Hermes/Paperclip) at once. Both drive the
+    # clients and /mcp clients (e.g. Hermes) at once. Both drive the
     # same low-level Server (already safe under many concurrent SSE clients:
     # each connection gets its own streams; the handler dicts are read-only).
     # /health, the Bearer/X-API-Key/?api_key= auth gate, and the REST
