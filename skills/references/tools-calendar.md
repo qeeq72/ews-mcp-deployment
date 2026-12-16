@@ -51,7 +51,8 @@ returned as `graph_event_id`, and `id_format` tells you which form `item_id` too
 | `location` | string |  | Physical location (optional; the Teams link is added regardless) |
 | `attendees` | array |  | Attendee email addresses (optional). **Graph emails invites on creation.** |
 | `target_mailbox` | string |  | Mailbox to create the meeting in (defaults to the configured mailbox) |
-| `allow_transcription` | boolean |  | Sets the meeting's `allowTranscription` (whether transcription may be used). Omit to keep Teams defaults. Does not auto-start transcription (that is Teams policy). Best-effort: the result's `transcription` field says `applied` or `not applied: <reason>`; a failure does not undo the meeting. |
+| `allow_transcription` | boolean |  | Sets the meeting's `allowTranscription` (whether transcription may be used). Omit to keep Teams defaults. Does not auto-start transcription; use `record_automatically` for that. |
+| `record_automatically` | boolean |  | The meeting's **"Record and transcribe automatically"** option (`onlineMeeting.recordAutomatically`): recording **and** transcription start when the meeting begins. Forces `allowTranscription=true`. **Defaults to `true` in this deployment** — every meeting created here records automatically; pass `false` to opt out for a single meeting. Also records video (organizer's OneDrive, ~120-day expiry). If the tenant meeting policy blocks auto recording it may be ignored; the result's `transcription` field reports what was applied (`… applied`, `… applied; NOT HONORED: <field>`, or `not applied: <reason>`). A failure never undoes the meeting. |
 
 > If the deployment's Azure app lacks the Graph `OnlineMeetings.ReadWrite.All`
 > permission + application access policy, this tool fails with an explicit error

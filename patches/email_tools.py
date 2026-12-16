@@ -27,6 +27,10 @@ FLAG_STATUS_MAP = {
 }
 import re
 
+# --- PATCH: attachment integrity metadata (truncation incident) ---
+import hashlib
+# --- END PATCH ---
+
 from .base import BaseTool
 from ..models import SendEmailRequest, EmailSearchRequest, EmailDetails
 from ..exceptions import ToolExecutionError, ValidationError
@@ -939,6 +943,13 @@ class SendEmailTool(BaseTool):
 
             # Add attachments if provided
             attachment_count = 0
+            # --- PATCH: attachment integrity metadata (truncation incident) ---
+            # Record what actually gets attached (name/size/sha256) so the
+            # response proves the delivered bytes instead of the caller having
+            # to trust a bare success flag. See attachment_guard.py.
+            sent_attachments_meta: List[Dict[str, Any]] = []
+            inline_warnings: List[str] = []
+            # --- END PATCH ---
             if request.attachments:
                 for file_path in request.attachments:
                     try:
@@ -953,6 +964,15 @@ class SendEmailTool(BaseTool):
                             message.attach(attachment)
                             attachment_count += 1
                             self.logger.info(f"Attached file: {file_name} ({len(content)} bytes)")
+                            # --- PATCH: attachment integrity metadata ---
+                            sent_attachments_meta.append({
+                                "name": file_name,
+                                "size_bytes": len(content),
+                                "sha256": hashlib.sha256(content).hexdigest(),
+                                "is_inline": False,
+                                "integrity_verified": True,
+                            })
+                            # --- END PATCH ---
                     except FileNotFoundError:
                         raise ToolExecutionError(f"Attachment file not found: {file_path}")
                     except PermissionError:
@@ -967,6 +987,20 @@ class SendEmailTool(BaseTool):
             if inline_count > 0:
                 attachment_count += inline_count
                 self.logger.info(f"Added {inline_count} inline (base64) attachment(s)")
+
+            # --- PATCH: attachment integrity metadata (truncation incident) ---
+            # attach_inline_files is the attachment_guard-validated drop-in
+            # (rebound at startup); it returns an int subclass carrying
+            # per-attachment size/sha256 metadata and warnings for large
+            # payloads that could not be verified server-side.
+            sent_attachments_meta.extend(getattr(inline_count, "meta", None) or [])
+            inline_warnings = list(getattr(inline_count, "warnings", None) or [])
+            integrity_extras: Dict[str, Any] = {}
+            if sent_attachments_meta:
+                integrity_extras["attachments"] = sent_attachments_meta
+            if inline_warnings:
+                integrity_extras["warnings"] = inline_warnings
+            # --- END PATCH ---
 
             # Dry-run short-circuit: return a preview of what WOULD be sent
             # without actually calling message.send(). Nothing is persisted
@@ -990,6 +1024,7 @@ class SendEmailTool(BaseTool):
                     attachments_count=attachment_count,
                     importance=request.importance.value,
                     mailbox=mailbox,
+                    **integrity_extras,
                 )
 
             # Send the message (attachments are included automatically)
@@ -1014,7 +1049,8 @@ class SendEmailTool(BaseTool):
                 message_id=ews_id_to_str(message.id) if hasattr(message, 'id') else None,
                 sent_time=datetime.now().isoformat(),
                 recipients=request.to,
-                mailbox=mailbox
+                mailbox=mailbox,
+                **integrity_extras,
             )
 
         except Exception as e:
@@ -2041,6 +2077,32 @@ class GetEmailDetailsTool(BaseTool):
             attachments = safe_get(item, "attachments", []) or []
             attachment_names = [att.name for att in attachments if att and hasattr(att, "name") and att.name]
 
+            # --- PATCH: attachment_details with size + sha256 ---
+            # Read-side verification: the incident agent could only see
+            # has_attachments=true and had no way to check the delivered
+            # bytes. attachment_details reports each attachment's size
+            # (decoded bytes via GetAttachment — the store-side Attachment.size
+            # / EWS t:Size includes a constant encoding overhead, observed +238 B
+            # on live test fixtures, so it is only a fallback) and sha256
+            # (downloaded via GetAttachment on demand); sha256 is null when the
+            # content cannot be fetched.
+            attachment_details = []
+            for att in attachments:
+                if not att or not getattr(att, "name", None):
+                    continue
+                detail: Dict[str, Any] = {"name": att.name, "size": safe_get(att, "size", None)}
+                try:
+                    content = att.content
+                except Exception:
+                    content = None
+                if content is not None:
+                    detail["size"] = len(content)
+                    detail["sha256"] = hashlib.sha256(content).hexdigest()
+                else:
+                    detail["sha256"] = None
+                attachment_details.append(detail)
+            # --- END PATCH ---
+
             text_body_raw = safe_get(item, "text_body", "") or ""
             html_body_raw = str(safe_get(item, "body", "") or "")
 
@@ -2099,6 +2161,9 @@ class GetEmailDetailsTool(BaseTool):
                 "has_attachments": safe_get(item, "has_attachments", False),
                 "importance": safe_get(item, "importance", "Normal") or "Normal",
                 "attachments": attachment_names,
+                # --- PATCH: attachment_details ---
+                "attachment_details": attachment_details,
+                # --- END PATCH ---
             }
 
             # Projection: when fields=[...] is provided, return only those

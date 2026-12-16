@@ -911,6 +911,20 @@ class EWSMCPServer:
         folder_resolve_patch.apply()
         # --- END PATCH ---------------------------------------------------------
 
+        # --- PATCH: attachment integrity guard (monkey-patches) ---------------
+        # Upstream attach_inline_files / AddAttachmentTool base64-decode without
+        # validation: a payload truncated in transit (LLM tool-args clipping —
+        # 2026-12-16) decodes into a short corrupt file that
+        # Exchange accepts, and the tool still reports success: true. apply()
+        # swaps in a validating attach_inline_files (strict base64, ZIP/magic
+        # format checks, optional expected_size_bytes / expected_sha256), and
+        # hardens add_attachment the same way. The patched send_email echoes
+        # per-attachment size/sha256; get_email_details gains attachment_details.
+        # See attachment_guard.py.
+        from . import attachment_guard
+        attachment_guard.apply()
+        # --- END PATCH ---------------------------------------------------------
+
         # --- PATCH: deployment-level per-tool blocklist ------------------------
         # Upstream only gates tools by group (ENABLE_* flags); this adds per-tool
         # granularity. DISABLED_TOOLS is a comma-separated list of tool names to
@@ -1544,7 +1558,7 @@ class EWSMCPServer:
     # run_sse() is left untouched (its /sse clients carry no risk); when
     # include_sse=True this method *also* serves the SSE endpoints on the same
     # port, so both transports run in one process concurrently — legacy /sse
-    # clients and /mcp clients (e.g. Hermes/Paperclip) at once. Both drive the
+    # clients and /mcp clients (e.g. Hermes) at once. Both drive the
     # same low-level Server (already safe under many concurrent SSE clients:
     # each connection gets its own streams; the handler dicts are read-only).
     # /health, the Bearer/X-API-Key/?api_key= auth gate, and the REST

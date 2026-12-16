@@ -70,7 +70,7 @@ openssl rand -hex 32
 
 This is a **standard MCP HTTP server** — the connection contract is the same for
 any MCP client (Claude Desktop, Claude Code, a custom agent like Hermes,
-Paperclip, etc.). Under the default `MCP_TRANSPORT=all` both transports are live,
+etc.). Under the default `MCP_TRANSPORT=all` both transports are live,
 so pick whichever your client supports. Only the config *syntax* differs per
 client. Every client needs three things:
 
@@ -111,7 +111,7 @@ server rejects the connection.
 }
 ```
 
-**Any other agent (e.g. Hermes, Paperclip):** register an MCP server (SSE or
+**Any other agent (e.g. Hermes):** register an MCP server (SSE or
 Streamable-HTTP) using whatever configuration mechanism that agent provides,
 plugging in the matching URL + the same `Bearer` header. There is no
 Claude-specific magic in the endpoint.

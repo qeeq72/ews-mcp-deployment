@@ -6,11 +6,20 @@ Read-only by default. --mutate also sends ONE test email to yourself, moves it
 it, and finally moves the email, its Sent Items copy and the draft to Deleted
 Items. Nothing is hard-deleted.
 
+--meeting-test creates ONE Teams meeting tomorrow with record_automatically=true
+(Graph onlineMeeting.recordAutomatically, "Record and transcribe automatically"),
+checks the join link and the reported transcription outcome (the tool reads the
+PATCH response back and flags NOT HONORED when the tenant policy ignores the
+field), then deletes the meeting. Target mailbox: SMOKE_MEETING_MAILBOX (default:
+the deployment's EWS_EMAIL); the Graph app credentials must cover it. Whether the
+recording actually starts when the meeting begins can only be seen by joining
+it; check the meeting's own options/recordings afterwards if you want that.
+
 Needs a test folder created by hand in Outlook: Inbox/MCP-Smoke/Nested
 (override with SMOKE_FOLDER; its first segment must be a standard folder).
 
     set -a; source .env; set +a      # MCP_API_KEY, plus EWS_EMAIL for --mutate
-    python3 scripts/smoke.py [--mutate]
+    python3 scripts/smoke.py [--mutate] [--meeting-test]
 
 Calls the REST surface (POST /api/tools/<name>) at SMOKE_BASE_URL (default
 http://127.0.0.1:8000), which runs the same tools as MCP. Never prints the API
@@ -24,6 +33,7 @@ import sys
 import time
 import urllib.error
 import urllib.request
+from datetime import datetime, timedelta, timezone
 
 BASE = os.environ.get("SMOKE_BASE_URL", "http://127.0.0.1:8000")
 SMOKE_FOLDER = os.environ.get("SMOKE_FOLDER", "Inbox/MCP-Smoke/Nested")
@@ -204,15 +214,68 @@ def mutate(ctx):
             call("move_email", message_ids=[i], destination_folder="deleted")
 
 
+def meeting_test():
+    """--meeting-test: one real Teams meeting, record_automatically=true, then cleanup.
+
+    Target mailbox: SMOKE_MEETING_MAILBOX (defaults to the deployment's EWS_EMAIL).
+    The Graph app credentials must cover that mailbox (application access policy).
+    If the EWS id resolution fails (e.g. the mailbox is cloud-only and unreachable
+    from the deployment's EWS endpoint), the tool falls back to the Graph event id
+    and delete_appointment cannot remove it — the id is printed for manual cleanup.
+    """
+    mailbox = os.environ.get("SMOKE_MEETING_MAILBOX")
+    day = (datetime.now().astimezone() + timedelta(days=1)).replace(
+        hour=11, minute=0, second=0, microsecond=0)
+    start = day.astimezone(timezone.utc).isoformat()
+    end = (day + timedelta(hours=1)).astimezone(timezone.utc).isoformat()
+    print(f"\n=== create_online_meeting (record_automatically=true"
+          f"{', mailbox=' + mailbox if mailbox else ''}) ===")
+    args = dict(subject="MCP-Smoke meeting (auto-deleted)", start_time=start,
+                end_time=end, record_automatically=True)
+    if mailbox:
+        args["target_mailbox"] = mailbox
+    res = call("create_online_meeting", **args)
+    if not res.get("success"):
+        check("create succeeded", False, err(res))
+        return
+    join = res.get("join_url")
+    check("join_url returned", bool(join) and join.startswith("https://teams.microsoft.com/"),
+          (join or "")[:60])
+    tr = res.get("transcription") or ""
+    check("transcription applied (no NOT HONORED)",
+          "recordAutomatically=true" in tr and "applied" in tr and "NOT HONORED" not in tr, tr)
+    item_id = res.get("item_id")
+    id_format = res.get("id_format")
+    check("item_id returned", bool(item_id), f"{id_format}: {item_id}")
+    print("\n=== cleanup ===")
+    if id_format == "ews":
+        del_args = dict(item_id=item_id, send_cancellation=False)
+        if mailbox:
+            del_args["target_mailbox"] = mailbox
+        res = call("delete_appointment", **del_args)
+        check("meeting deleted", res.get("success") is not False, err(res))
+        if not res.get("success"):
+            print(f"  !! delete failed, remove manually: {item_id}")
+    else:
+        report("SKIP", "meeting deleted",
+               f"Graph id only, delete_appointment cannot remove it — delete manually "
+               f"in Outlook (graph_event_id={res.get('graph_event_id') or item_id})")
+    print(f"  meeting: {day:%Y-%m-%d %H:%M %Z}, item_id={item_id} ({id_format})")
+
+
 def main():
     ap = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
     ap.add_argument("--mutate", action="store_true", help="also run the checks that change the mailbox")
+    ap.add_argument("--meeting-test", action="store_true",
+                    help="also create one Teams meeting with record_automatically=true, verify, then delete it")
     args = ap.parse_args()
     if not os.environ.get("MCP_API_KEY"):
         sys.exit("MCP_API_KEY not set: run `set -a; source .env; set +a` first")
     ctx = readonly()
     if args.mutate:
         mutate(ctx)
+    if args.meeting_test:
+        meeting_test()
     print("FAILED" if failures else "OK", f"({failures} failure(s))")
     sys.exit(1 if failures else 0)
 
