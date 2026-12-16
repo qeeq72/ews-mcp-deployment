@@ -22,7 +22,8 @@ Needs a test folder created by hand in Outlook: Inbox/MCP-Smoke/Nested
     python3 scripts/smoke.py [--mutate] [--meeting-test]
 
 Calls the REST surface (POST /api/tools/<name>) at SMOKE_BASE_URL (default
-http://127.0.0.1:8000), which runs the same tools as MCP. Never prints the API
+http://<MCP_BIND_HOST>:<MCP_HOST_PORT>, i.e. http://127.0.0.1:8000; a 0.0.0.0
+bind is reached via 127.0.0.1), which runs the same tools as MCP. Never prints the API
 key. Exit code 1 if any check FAILs. Run after every image bump.
 """
 
@@ -35,7 +36,11 @@ import urllib.error
 import urllib.request
 from datetime import datetime, timedelta, timezone
 
-BASE = os.environ.get("SMOKE_BASE_URL", "http://127.0.0.1:8000")
+_bind = os.environ.get("MCP_BIND_HOST") or "127.0.0.1"
+if _bind == "0.0.0.0":
+    _bind = "127.0.0.1"
+BASE = os.environ.get(
+    "SMOKE_BASE_URL", f"http://{_bind}:{os.environ.get('MCP_HOST_PORT') or 8000}")
 SMOKE_FOLDER = os.environ.get("SMOKE_FOLDER", "Inbox/MCP-Smoke/Nested")
 failures = 0
 

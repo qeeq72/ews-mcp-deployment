@@ -26,14 +26,19 @@ services:
       # Other values: "sse", "streamable-http", "stdio" (one at a time).
       MCP_TRANSPORT: "all"
       # Must be 0.0.0.0 for Docker port forwarding; the ports mapping below
-      # binds it to 127.0.0.1 on the host.
+      # decides which host address it is published on.
       MCP_HOST: "0.0.0.0"
       MCP_PORT: "8000"
       LOG_LEVEL: "INFO"
       # Per-tool blocklist (DISABLED_TOOLS) is a per-deployment policy knob —
       # it lives in .env, not here. Enforced by patches/main.py.
     ports:
-      - "127.0.0.1:8000:8000"
+      # Host address/port via MCP_BIND_HOST / MCP_HOST_PORT (in .env or the
+      # shell; defaults 127.0.0.1 / 8000 — loopback only). The container port
+      # stays 8000 (MCP_PORT above, healthcheck below). Anything other than
+      # loopback exposes the server to the network: MCP_API_KEY is then the
+      # only gate and traffic is plain HTTP.
+      - "${MCP_BIND_HOST:-127.0.0.1}:${MCP_HOST_PORT:-8000}:8000"
     volumes:
       - ./data:/app/data
       - ./logs:/app/logs

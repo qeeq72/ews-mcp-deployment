@@ -10,7 +10,8 @@ artifacts: [docker-compose.yml](docker-compose.yml), the upstream bug-fix /
 capability [patches/](patches/), an `.env` template, and the client-side usage
 [skills/](skills/).
 
-The server is published on `http://127.0.0.1:8000` (loopback only). The default
+The server is published on `http://127.0.0.1:8000` by default (loopback only;
+host address/port set by `MCP_BIND_HOST` / `MCP_HOST_PORT`). The default
 deployment (`MCP_TRANSPORT=all`) serves **both** the SSE endpoint (`/sse` +
 `/messages`) and the Streamable-HTTP endpoint (`/mcp`) at once; a client connects
 to whichever it supports with a `Bearer` token (see [Connect a client](#4-connect-a-client)).
@@ -196,6 +197,8 @@ These live in **`.env`** (per-deployment values and secrets).
 |---|---|---|
 | `EWS_SERVER_URL` | `https://outlook.office365.com/EWS/Exchange.asmx` | The EWS endpoint. Fixed and well-known for Office 365; change only for on-prem/other clouds. |
 | `MCP_TRANSPORT` | `all` | Which MCP transport(s) to serve. `all` (default) = SSE (`/sse`+`/messages`) **and** Streamable-HTTP (`/mcp`) on the one port at once; `sse` / `streamable-http` / `stdio` run a single one. **Set in [docker-compose.yml](docker-compose.yml)** (its `environment:` overrides `.env`), not in `.env`. |
+| `MCP_BIND_HOST` | `127.0.0.1` | Host address the server is published on. Default = loopback only. `0.0.0.0` / a LAN IP exposes it to the network — see [Security notes](#security-notes). |
+| `MCP_HOST_PORT` | `8000` | Host port the server is published on. Host side only — the container always listens on 8000. Client URLs (`.mcp.json` etc.) must use the same address and port. |
 | `TIMEZONE` | `UTC` | **Fallback only**, applied to *naive* datetimes (no offset). Returned times carry `+00:00`. The user roams across time zones, so clients should always send offset-aware ISO 8601 (e.g. `2026-06-10T09:00:00+05:00`) and convert UTC back to the user's local zone on display. `UTC` keeps any accidental naive value unambiguous. Must be an **IANA name** (`UTC`, `Europe/Moscow`), never an offset like `UTC+03:00`. |
 | `DISABLED_TOOLS` | `delete_email,delete_contact,manage_folder` | **Per-tool blocklist** — comma-separated tool names dropped at startup. This is the *only* per-tool knob; the `ENABLE_*` flags below are group-level. Enforced server-side by [patches/main.py](patches/main.py): listed tools are removed before any client sees them in `tools/list`, so it applies to every client at once. The default blocks (1) the two highest-risk deletes (`delete_email`, `delete_contact`) and (2) `manage_folder`: under app-only OAuth each action succeeds on the server and then reports an error (exchangelib's post-save folder-cache update walks non-IPM folders), and its "soft" delete is really a permanent hard delete. `find_folder` and `search_by_conversation` were blocked too until [patches/folder_resolve_patch.py](patches/folder_resolve_patch.py) fixed folder enumeration — remove them from an older `.env`. Add `delete_appointment` / `delete_task` / `delete_attachment` to block more, or leave empty to disable nothing. |
 
@@ -389,8 +392,11 @@ permission / access policy. Once granted, the same call returns `join_url`.
 
 ## Security notes
 
-- Port `8000` is bound to `127.0.0.1` only — keep it local unless you have a
-  specific reason to expose it (and even then, the `MCP_API_KEY` is the gate).
+- By default the server is bound to `127.0.0.1` only (`MCP_BIND_HOST`) — keep it
+  local unless you have a specific reason to expose it. When you set
+  `MCP_BIND_HOST` to `0.0.0.0` or a LAN IP, `MCP_API_KEY` is the only gate and
+  the transport is plain HTTP (the key travels in cleartext): put a TLS reverse
+  proxy and/or a firewall allowlist in front, and use a long random key.
 - `.env`, `.mcp.json`, `data/`, and `logs/` are gitignored — they hold
   credentials, the live API key, the cached mailbox, and message content. Never
   commit them.
